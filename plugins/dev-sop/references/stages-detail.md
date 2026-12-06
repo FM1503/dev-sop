@@ -99,6 +99,60 @@
 **双写约定**：卡片语义由主会话负责，code-worker 不改账本文件（例外：实现任务本身受委托落盘账本骨架/模板文件）。
 **软门禁**：Stop 时若本会话有代码写入触点（gate touch 文件）且 ACTIVE.md mtime 早于该触点 → block 一次提示落盘（同会话第二次 Stop 放行）；无账本目录、无 session、任何异常一律 fail-open，行为与 v1.10.3 一致。
 
+## 第 1.6 节：阶段 0.8 多任务并发细则（v1.13.0，规格 docs/specs/concurrent-tasks.md）
+
+**触发**：一条消息含多个开发需求；或会话中已有未闭环任务时来新需求。目标：主会话只做分发、批准关口与聚合汇报，调研/勘探/拟稿落盘/编码/审查全部子代理化，独立任务并行不冲突、绝对安全（钩子强制）。
+
+### 1.6.1 任务表模板（拆解后呈报用户确认）
+
+```markdown
+| slug | tier | 声明文件 | 依赖 | 通道 |
+| --- | --- | --- | --- | --- |
+| task-a | S | src/a.js, src/util.js | 无 | 0S 快速通道 |
+| task-b | L | docs/specs/task-b.md（code-files 见 spec） | 依赖 task-a | 全量流程 |
+```
+
+拆解规则：声明文件相交（同一文件被两个任务改动）的任务**串行**（后序等前序闭环）或**合并**为一份变更单；完全独立才并行。每任务各自走 S/M/L 通道，阶段可错开。
+
+### 1.6.2 并行调度模板（同一条消息多 Agent 并发）
+
+- **调研并行**：每主题一个 `dev-sop:researcher`（prompt 首行 `RESEARCHER-READONLY` + 主题问题清单），同消息并发 N 个；返回纪要由主会话合并进各自 spec 的"调研结论"节。
+- **勘探并行**：每任务一个 `dev-sop:prospector`（首行 `PROSPECTOR-READONLY`），同消息并发。
+- **编码并行**：各任务编码委派逐个发出（gate 逐个过任务文件锁登记后放行）；声明文件相交的委派会被钩子转**用户仲裁**（ask），不要绕过。
+- **审查并行**：每任务闭环时委派 `dev-sop:reviewer`，diff 获取方式用 **pathspec 限定**：`git diff -- <该任务声明文件>`（多任务窗口内禁止 WIP commit 冻结基线，pathspec 即任务边界）。
+
+### 1.6.3 多任务窗口规则（钩子强制，≥2 存活编码 claim 时激活）
+
+| 规则 | 强制点 | 拦截时出路 |
+| --- | --- | --- |
+| 编码委派过文件锁 | gate acquire：声明文件相交 → `permissionDecision: ask` 用户仲裁 | 等前序定稿 / 合并任务 / `task-lock.mjs release <slug>` |
+| 只可写各自声明文件 | gateFileWrite/gateBashWriteCommand 范围检查（含 UI 文件与 opaque 写入） | 补进变更单 changed-files / 归属既有任务 / 等窗口收窄 |
+| 禁 git commit/stash/reset/checkout/restore/clean | gate Bash 命令位检测（含 `git -C <path>` 变体） | 查看照常；diff 用 pathspec；提交等窗口收窄后按任务 pathspec 串行 |
+| Stop 全闭环 | accept-check 聚合（一次列出全部未闭环项，每项带下一步） | 逐项闭环；续作靠 flow-status + ACTIVE 账本 |
+
+窗口状态每轮注入（【多任务窗口】状态行）；在途 ≤1 时门禁行为与单任务流程逐字节一致（零回归）。**白名单共享文件**（package.json/README.md/.gitignore）窗口内不强制归属，由主会话串行安排改动时序。
+
+### 1.6.4 任务锁机制与排障
+
+- 锁文件 `~/.zcode/hooks/dev-sop-tasklock-<projHash>.json`（projHash=项目根路径哈希；**项目级键控，跨会话/多窗口同仓库同样受保护**）；claim 含 kind/tier/files/since/session/overlap。
+- 登记：编码类 Agent 委派经 gate 自动 acquire（S/M 变更单取 prompt 内联 changed-files，L 取盘上 spec code-files+ui-files；同 slug 重发幂等覆盖）。
+- 释放：**惰性自动**——任务闭环（accept 标记 / review-report pass / S 级 lint 干净）后下次锁读取即剔除；运维命令 `node scripts/task-lock.mjs list | prune | release <slug> | acquire <slug> --kind spec|change --files a.js`（acquire 供用户批准交集写入后手动登记，overlap 字段留痕）。
+- 排障：锁卡死（任务中止但未闭环）→ `release <slug>`；误拦排查先看 `~/.zcode/hooks/dev-sop.log`（事件含 tasklock 前缀 reason）；任务正式中止应把变更单 status 回 draft 再 release。
+- 已知上限：并行子代理同时过钩子时锁读-改-写存在毫秒级竞态窗口（tmp+rename 原子替换缓解）。
+
+### 1.6.5 聚合汇报模板
+
+每个任务节点（批准 / 实现完成 / 审查 verdict / 定稿）主会话向用户逐任务汇报；多任务可合并一轮：
+
+```markdown
+| 任务 | 阶段 | 结果 | 下一步 |
+| --- | --- | --- | --- |
+| task-a | 4.5 审查 | reviewer verdict=pass（P0/P1=0） | 待定稿确认 |
+| task-b | 3 规格 | 全文已呈报 | 待批准（AskUserQuestion） |
+```
+
+批准关口逐任务进行，AskUserQuestion 可跨任务合批（仍 ≤4 问/批）；定稿提交在窗口收窄后按任务 pathspec 串行（`git commit -- <该任务声明文件> -m "..."`）。
+
 ## 第 2 节：阶段 1 需求澄清访谈
 
 **不许臆测任何未确认的需求。** 凡是用户没有明确说过的，都必须问。

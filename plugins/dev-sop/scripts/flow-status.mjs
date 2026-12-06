@@ -22,6 +22,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+
+// v1.13.0：复用 hooks/gate.js 的任务锁判定（单一事实来源；gate 不依赖本脚本，无环）
+const requireCjs = createRequire(import.meta.url);
 
 function parseFrontmatter(md) {
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md);
@@ -161,21 +165,30 @@ function classify(info, reportDirs, root) {
 
 function render(rows) {
   const out = [
-    '| slug | 来源 | 状态 | 下一步 |',
-    '| --- | --- | --- | --- |',
+    '| slug | 来源 | 状态 | 下一步 | 锁 |',
+    '| --- | --- | --- | --- | --- |',
   ];
   for (const r of rows) {
-    out.push('| ' + r.slug + ' | ' + r.source + ' | ' + r.state + ' | ' + r.next + ' |');
+    out.push('| ' + r.slug + ' | ' + r.source + ' | ' + r.state + ' | ' + r.next + ' | ' + (r.lock || '') + ' |');
   }
   return out.join('\n') + '\n';
 }
 
 function flowStatus(root) {
   const { bySlug, reportDirs } = collectSlugs(root);
+  // v1.13.0：任务锁占用（additive 列；读锁失败按无锁显示，不影响既有状态判定）
+  let claims = {};
+  try {
+    const gate = requireCjs('../hooks/gate.js');
+    claims = gate.readActiveClaims(root).claims;
+  } catch (e) {
+    claims = {};
+  }
   const rows = [];
   for (const info of bySlug.values()) {
     const c = classify(info, reportDirs, root);
-    rows.push({ slug: info.slug, source: info.source, state: c.state, next: c.next });
+    const lock = claims[info.slug] ? '在途（' + (claims[info.slug].files || []).length + ' 文件）' : '';
+    rows.push({ slug: info.slug, source: info.source, state: c.state, next: c.next, lock: lock });
   }
   rows.sort((a, b) => a.slug.localeCompare(b.slug));
   return rows;

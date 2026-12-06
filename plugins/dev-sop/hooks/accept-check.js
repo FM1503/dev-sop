@@ -783,6 +783,7 @@ let reviewChainLog = 'multi';
 function block(reason) {
   const finalReason = consecutiveSSuffix ? reason + consecutiveSSuffix : reason;
   process.stdout.write(JSON.stringify({ decision: 'block', reason: finalReason }) + '\n');
+  process.stderr.write('[dev-sop] ' + finalReason + '\n'); // v1.13.0 双通道：拦截展示面读 stderr
   appendLog('Stop', 'block', finalReason);
   return 0;
 }
@@ -854,8 +855,11 @@ async function main() {
     return 0;
   }
 
+  // v1.13.0 聚合容器：收集全部未闭环项后一次 block（单项文案与 v1.12.0 逐字节一致）
+  const failures = [];
+
   for (const spec of undeclaredSpecs) {
-    return block(
+    failures.push(
       '规格 docs/specs/' + spec.slug + '.md 已批准但未声明产出文件（code-files/ui-files）。' +
       '请在 frontmatter 补充 code-files: <逗号分隔目标代码文件>（纯文档/调研任务显式写 code-files: none），' +
       '并按任务书测试计划表执行验收、产出 docs/specs/' + spec.slug + '.test-report.json。'
@@ -877,7 +881,7 @@ async function main() {
     const reportPath = path.join(projectRoot, 'docs', 'specs', spec.slug + '.ui-report.json');
     const failure = checkReport(reportPath);
     if (failure) {
-      return block(
+      failures.push(
         'spec "' + spec.slug + '" 检测到 UI 文件已实现但量化验收未通过（' + failure + '）。' +
         '必须：用内置浏览器在至少两个视口（默认宽度+一个非默认宽度）执行 hooks/ui-collect.js 采集几何 JSON，' +
         '逐个运行 node hooks/ui-analyzer.mjs <json> --out docs/specs/' + spec.slug + '.ui-report.json' +
@@ -902,7 +906,7 @@ async function main() {
     const reportPath = path.join(projectRoot, 'docs', 'specs', spec.slug + '.test-report.json');
     const failure = checkTestReport(reportPath);
     if (failure) {
-      return block(
+      failures.push(
         'spec "' + spec.slug + '" 检测到代码文件已实现但验收测试报告未通过（' + failure + '）。' +
         '必须：按任务书的验收测试计划表逐条执行测试（遵守 references/testing-rules.md 纪律：' +
         '单命令≤2分钟显式 timeout、fail-fast、禁止后台/监听模式），' +
@@ -938,7 +942,7 @@ async function main() {
     if (!verdict.allow) {
       // v1.10.3：文案按 lint 真实状态装配（lint 干净时不再出现任何 lint 指引）
       const msg = composeBlockMessage(verdict, spec.slug, 'spec');
-      return block(
+      failures.push(
         'spec "' + spec.slug + '" 已声明 review: required 且量化验收已通过，但分级审查链未通过。必须：\n' + msg.text +
         '纯文档/微小任务可在 spec frontmatter 显式声明 review: exempt 豁免。'
       );
@@ -965,13 +969,22 @@ async function main() {
     if (!verdict.allow) {
       // v1.10.3：文案按 lint 真实状态装配（lint 干净时不再出现任何 lint 指引）
       const msg = composeBlockMessage(verdict, note.slug, 'change');
-      return block(
+      failures.push(
         '变更单 docs/changes/' + note.slug + '.md（tier ' + note.tier + '）检测到改动文件已实现但分级审查链未通过。必须：\n' + msg.text
       );
     }
     if (verdict.chain) {
       reviewChainLog = reviewChainLog === 'multi' ? verdict.chain + '@' + note.slug : reviewChainLog + ',' + verdict.chain + '@' + note.slug;
     }
+  }
+
+  // ---- v1.13.0 聚合 flush：一次列出全部未闭环项（多任务 Stop 教学式聚合，规格 2.1.4）----
+  if (failures.length === 1) return block(failures[0]);
+  if (failures.length > 1) {
+    return block(
+      '检测到 ' + failures.length + ' 个未闭环项（多任务请逐项处理，全部闭环后本会话才能结束）：\n' +
+      failures.map((f, i) => String(i + 1) + '. ' + f).join('\n')
+    );
   }
 
   // ---- v1.11.0 账本软门禁：本会话改过代码但 ACTIVE.md 未跟上 → 只拦一次（nag 闩锁）----
@@ -1004,11 +1017,22 @@ async function main() {
     // fail-open：账本门禁任何异常不阻断
   }
 
+  // v1.13.0：放行日志附任务锁摘要（只读；gate 对 accept-check 的依赖是惰性 require，无加载期环）
+  let tasklockSummary = '';
+  try {
+    const gate = require('./gate.js');
+    const tlSlugs = Object.keys(gate.readActiveClaims(projectRoot).claims);
+    if (tlSlugs.length > 0) tasklockSummary = ' + tasklock=' + tlSlugs.length + ':' + tlSlugs.join(',');
+  } catch (e) {
+    // 摘要缺失不影响放行
+  }
+
   appendLog(
     'Stop',
     'allow',
     (reviewChainLog && reviewChainLog !== 'multi' ? reviewChainLog + '@review-chain' : 'ui/code/review acceptance ok or nothing implemented') +
-      (consecutiveSSuffix ? ' + 5-consecutive-S-hint' : '')
+      (consecutiveSSuffix ? ' + 5-consecutive-S-hint' : '') +
+      tasklockSummary
   );
   return 0;
 }

@@ -28,7 +28,8 @@ const CONTEXT_TEXT =
   '9) 规格文档与线框在请求批准前，必须把全文完整呈现在回复中（长文档可分节完整展示，并附文件路径供用户在编辑器/面板打开核对）；批准必须通过 AskUserQuestion 的选项完成（如 批准/需修改/放弃），禁止让用户手动输入确认消息。线框选项必须用 preview 展示 ASCII 图；' +
   '10) 验收测试遵循测试纪律：金字塔分层（静态→单元→集成→浏览器，后者仅UI项且最少跑）、单命令≤2分钟显式设 timeout、整场≤10分钟、fail-fast 不重跑已绿、迭代只跑受影响测试、禁止后台/监听模式长跑；每条验收标准一个针对性测试，任务书测试计划表之外的测试禁止执行，交付前产出 <slug>.test-report.json；规格批准时 frontmatter 必须声明 code-files（逗号分隔目标代码文件；纯文档任务写 code-files: none），任务书测试计划表必须为五列：验收标准/测试层级/命令/预期输出/预计耗时；' +
   '11) 分级路由：收到开发需求先按判据定级——S（≤2 文件且净变更<30 行且无新建文件且无接口/依赖/配置变更且不涉 UI/LVGL 文件）走单问快速通道（AskUserQuestion 单问批准后写 docs/changes/<slug>.md 变更单，frontmatter status: approved + tier: S，免任务书/调研/线框/量化验收，reviewer 快审产出 docs/changes/<slug>.review-report.json），禁止小改套全流程；M（单项目内功能调整）走精简四步（1 批澄清≤3 问 + 加长变更单含 tier: M + 受影响测试单条 test-report + reviewer 快审）；L（新功能/新项目/任何 UI 或 LVGL 界面变更/跨模块）才走全量流程；判据不含 UI 文件——涉 UI 一律 ≥M 线框或 L 全量。' +
-  '12) 跨会话上下文账本：项目根存在 docs/context/ 时，本会话首轮已注入其 INDEX 索引（≤1.5KB），按索引按需 Read 卡片（ACTIVE/DECISIONS/CODEMAP/GOTCHAS），禁止一次全读；任务批准后建 ACTIVE 节并回填 INDEX，实现/审查完成更新 ACTIVE，踩坑追加 GOTCHAS，关键决策追加 DECISIONS，定稿清 ACTIVE 节、结论压入 DECISIONS 并更新 INDEX；docs/context/ 属主会话直写白名单；单卡 ≤150 行，超限把最旧节移入 docs/context/archive/。';
+  '12) 跨会话上下文账本：项目根存在 docs/context/ 时，本会话首轮已注入其 INDEX 索引（≤1.5KB），按索引按需 Read 卡片（ACTIVE/DECISIONS/CODEMAP/GOTCHAS），禁止一次全读；任务批准后建 ACTIVE 节并回填 INDEX，实现/审查完成更新 ACTIVE，踩坑追加 GOTCHAS，关键决策追加 DECISIONS，定稿清 ACTIVE 节、结论压入 DECISIONS 并更新 INDEX；docs/context/ 属主会话直写白名单；单卡 ≤150 行，超限把最旧节移入 docs/context/archive/。' +
+  '13) 多任务并发分发（v1.13.0）：一条消息含多个需求或已有在途任务时来新需求，主会话先拆任务表（slug/tier/声明文件/依赖），声明文件相交的任务串行或合并，独立任务并行推进（各自走 S/M/L 通道、阶段可错开，同消息可并行委派 dev-sop:researcher×N 调研 / prospector 勘探 / 编码 / 审查）；编码委派过任务文件锁（声明文件相交时钩子转用户仲裁 ask）；多任务窗口（≥2 编码任务在途，每轮注入【多任务窗口】状态行）内只可写各自声明文件、禁 git commit/stash/reset/checkout/restore/clean（审查 diff 用 git diff -- <该任务声明文件>，提交待窗口收窄后按任务 pathspec 串行）；锁查询/释放：node scripts/task-lock.mjs list / release <slug>；主会话只做分发、批准关口与聚合汇报，会话结束前全部已分发任务闭环（细则 stages-detail 第 1.6 节）。';
 
 // v1.2.0 闩锁常量（导出供单测校验）
 const LATCH_HOME_RELATIVE_DIR = path.join('.zcode', 'hooks');
@@ -48,8 +49,8 @@ const LEDGER_BLOCK_HEAD = '【上下文账本】docs/context/ 可用（按需 Re
 const LEDGER_BLOCK_TRUNC = '…（截断，全文见 docs/context/INDEX.md）';
 const LEDGER_INDEX_MAX_LINES = 60;
 const REMINDER_TEXT =
-  'dev-sop：十一条流程纪律已于本会话注入，继续严格遵守（关键标记：status/wireframe: approved、docs/changes 变更单与 tier S/M、' +
-  '执行书 docs/tasks/<slug>-exec.md 与 exec-plan: exempt、ui/test/review-report.json、lint-report + accept 标记、单命令≤2min、reviewer 独立审查（M 快审/S 免审）、账本 docs/context/（改过代码先落 ACTIVE））；细节遗忘时重读 spec 与任务书。';
+  'dev-sop：十三条流程纪律已于本会话注入，继续严格遵守（关键标记：status/wireframe: approved、docs/changes 变更单与 tier S/M、' +
+  '执行书 docs/tasks/<slug>-exec.md 与 exec-plan: exempt、ui/test/review-report.json、lint-report + accept 标记、单命令≤2min、reviewer 独立审查（M 快审/S 免审）、账本 docs/context/（改过代码先落 ACTIVE）、多任务窗口（任务文件锁/禁 git 写型子命令/pathspec diff/task-lock.mjs））；细节遗忘时重读 spec 与任务书。';
 
 // ---- 纯函数（导出供单测；不触碰 stdin/stdout/文件系统副作用） ----
 
@@ -97,21 +98,24 @@ function latchFileFor(sessionId, homeDir) {
 // 注入决策：无 id → inject（现状全文）；首轮 → inject-full（全文+提醒句，写闩锁）；次轮 → inject-reminder（一行）
 // v1.8.0 动态状态行（规格 2.C）：phaseHint 非空时末尾追加一行【当前状态】——首轮全文与一行提醒均追加；
 // 缺省/空串（无 docs 项目）不加，旧文案逐字符不变（闩锁回归约束）。
-function decideInjection(sessionId, latchExists, phaseHint, ledgerBlock) {
+// v1.13.0：新增第 5 参 windowHint（【多任务窗口】状态行），拼接位置同 phaseHint
+//（首轮全文与一行提醒均追加）；缺省/空串不加，旧调用与旧文案输出逐字符不变（闩锁回归约束）。
+function decideInjection(sessionId, latchExists, phaseHint, ledgerBlock, windowHint) {
   const hint = phaseHint ? '\n' + phaseHint : '';
   const ledger = ledgerBlock ? '\n' + ledgerBlock : '';
+  const win = windowHint ? '\n' + windowHint : '';
   if (!sessionId) {
-    return { decision: 'inject', text: CONTEXT_TEXT + hint, createLatch: false, withLedger: false };
+    return { decision: 'inject', text: CONTEXT_TEXT + hint + win, createLatch: false, withLedger: false };
   }
   if (!latchExists) {
     return {
       decision: 'inject-full',
-      text: CONTEXT_TEXT + LATCH_NOTICE + ledger + hint,
+      text: CONTEXT_TEXT + LATCH_NOTICE + ledger + hint + win,
       createLatch: true,
       withLedger: Boolean(ledgerBlock),
     };
   }
-  return { decision: 'inject-reminder', text: REMINDER_TEXT + hint, createLatch: false, withLedger: false };
+  return { decision: 'inject-reminder', text: REMINDER_TEXT + hint + win, createLatch: false, withLedger: false };
 }
 
 // ---- v1.8.0 computePhaseHint：轻量扫项目 docs → 一行【当前状态】（按优先级 first-match） ----
@@ -310,6 +314,32 @@ function computeLedgerBlock(projectRoot) {
   return [LEDGER_BLOCK_HEAD].concat(kept).join('\n') + warn;
 }
 
+// ---- v1.13.0 computeTaskWindowHint：读任务锁 → 【多任务窗口】一行（只读，不写锁）----
+// 引导层前置广播（规格 docs/specs/concurrent-tasks.md 2.1.2）：AI 行动前已知当前模式，
+// 拦截退化为兜底而非常态反馈。0 claim → ''；1 claim → 单任务措辞（门禁行为不变）；
+// ≥2 claim → 任务清单 + 窗口规则速览。拼接位置同 phaseHint。任何异常 fail-open 返回 ''。
+function computeTaskWindowHint(projectRoot) {
+  let claims;
+  try {
+    const gate = require('./gate.js'); // 单向依赖：gate 不 require inject，无循环
+    claims = gate.readActiveClaims(projectRoot).claims;
+  } catch (e) {
+    return '';
+  }
+  const slugs = Object.keys(claims);
+  if (slugs.length === 0) return '';
+  const brief = slugs.map((s) => s + '（声明 ' + ((claims[s].files || []).length) + ' 文件）').join('、');
+  if (slugs.length === 1) {
+    return '【多任务窗口】在途 1 任务：' + brief + '——单任务模式，门禁行为不变；新编码委派将登记任务文件锁。';
+  }
+  return (
+    '【多任务窗口】' + slugs.length + ' 个在途任务：' + brief +
+    '；规则速览：新编码委派过文件锁（声明文件相交时将请用户仲裁）；只可写各自声明文件（范围外写入会被拦）；' +
+    '禁 git commit/stash/reset/checkout/restore/clean（审查 diff 用 git diff -- <该任务声明文件>，提交待窗口收窄后按任务 pathspec 串行）；' +
+    '查询/释放锁：node scripts/task-lock.mjs list / release <slug>。'
+  );
+}
+
 // 输出文本裁决（P2-1）：inject-full 且闩锁未成功落盘 → 回退纯 CONTEXT_TEXT（不带提示句）。
 // 闩锁写失败时下一轮仍会全文注入，提示句与实际行为不符，故仅在写闩锁成功后才保留。
 function outputTextFor(plan, latchPersisted) {
@@ -490,11 +520,19 @@ async function main() {
   } catch (e) {
     phaseHint = '';
   }
+  // v1.13.0：【多任务窗口】状态行（只读锁，fail-open）
+  let windowHint = '';
+  try {
+    windowHint = computeTaskWindowHint(projectRoot);
+  } catch (e) {
+    windowHint = '';
+  }
   const plan = decideInjection(
     sessionId,
     latchFile ? existsSyncSafe(latchFile) : false,
     phaseHint,
-    ledgerBlock
+    ledgerBlock,
+    windowHint
   );
 
   let latchPersisted = true;
@@ -575,4 +613,6 @@ module.exports = {
   LEDGER_INDEX_MAX_LINES,
   ledgerLatchFileFor,
   computeLedgerBlock,
+  // v1.13.0 多任务窗口状态行（规格 docs/specs/concurrent-tasks.md 2.1.2）
+  computeTaskWindowHint,
 };

@@ -28,6 +28,7 @@ const {
   cleanStaleLatches,
   CONTEXT_TEXT,
   computePhaseHint,
+  computeTaskWindowHint,
 } = require('../hooks/inject.js');
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -122,9 +123,9 @@ test('outputTextFor：闩锁写失败时输出不含提示句（fail-open 与实
   assert.strictEqual(outputTextFor(decideInjection('t1', true), false), REMINDER_TEXT);
 });
 
-test('REMINDER_TEXT：一行提醒文案含全部关键标记（v1.4.0 增补变更单标记；v1.5.0 增补执行书标记）', () => {
+test('REMINDER_TEXT：一行提醒文案含全部关键标记（v1.13.0 增补多任务窗口标记）', () => {
   for (const marker of [
-    '十一条流程纪律',
+    '十三条流程纪律',
     'status',
     'wireframe: approved',
     'docs/changes 变更单',
@@ -135,6 +136,9 @@ test('REMINDER_TEXT：一行提醒文案含全部关键标记（v1.4.0 增补变
     'lint-report + accept 标记',
     '单命令≤2min',
     'reviewer 独立审查',
+    '多任务窗口',
+    '任务文件锁',
+    'task-lock.mjs',
     '重读 spec 与任务书',
   ]) {
     assert.ok(REMINDER_TEXT.includes(marker), '提醒文案缺少标记：' + marker);
@@ -142,8 +146,8 @@ test('REMINDER_TEXT：一行提醒文案含全部关键标记（v1.4.0 增补变
   assert.ok(!REMINDER_TEXT.includes('\n'), '提醒必须只有一行');
 });
 
-test('CONTEXT_TEXT：十二条纪律完整，第 5 条含勘探义务+执行书+豁免（v1.5.0 改写），第 6 条含分级审查链（v1.10.0），第 11 条含分级路由（v1.4.0 新增），第 12 条含上下文账本（v1.11.0）', () => {
-  for (let i = 1; i <= 12; i++) {
+test('CONTEXT_TEXT：十三条纪律完整，第 5 条含勘探义务+执行书+豁免（v1.5.0 改写），第 6 条含分级审查链（v1.10.0），第 11 条含分级路由（v1.4.0 新增），第 12 条含上下文账本（v1.11.0），第 13 条含多任务并发分发（v1.13.0）', () => {
+  for (let i = 1; i <= 13; i++) {
     assert.ok(CONTEXT_TEXT.includes(i + ')'), '缺少第 ' + i + ' 条');
   }
   const item5 = /5\)([^]*?)6\)/.exec(CONTEXT_TEXT);
@@ -195,6 +199,91 @@ test('CONTEXT_TEXT：第 6 条含统一 diff 审查与精简委派模板（v1.12
   for (const stale of ['全审模式', '全审六维', '报告四段', '复审轮优先消费执行书验证清单']) {
     assert.ok(!item6[1].includes(stale), '第 6 条仍残留旧模式表述：' + stale);
   }
+});
+
+// ---- v1.13.0 第 13 条 + 多任务窗口状态行（规格 docs/specs/concurrent-tasks.md 2.1）----
+
+test('CONTEXT_TEXT：第 13 条含多任务并发分发关键标记（v1.13.0）', () => {
+  const item13 = /13\)([^]*)$/.exec(CONTEXT_TEXT);
+  assert.ok(item13, '未能截取第 13 条');
+  for (const marker of [
+    '多任务并发分发',
+    '任务表',
+    '任务文件锁',
+    '用户仲裁',
+    '【多任务窗口】',
+    '禁 git commit',
+    'pathspec',
+    'task-lock.mjs',
+    '分发、批准关口与聚合汇报',
+  ]) {
+    assert.ok(item13[1].includes(marker), '第 13 条缺少标记：' + marker);
+  }
+});
+
+test('computeTaskWindowHint：0 claim 空串；1 claim 单任务措辞；≥2 claim 规则速览（A5）', () => {
+  const gate = require('../hooks/gate.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-sop-win-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-sop-winlock-'));
+  const prevLock = process.env.DEV_SOP_LOCK_DIR;
+  const prevProj = process.env.ZCODE_PROJECT_DIR;
+  process.env.DEV_SOP_LOCK_DIR = dir;
+  process.env.ZCODE_PROJECT_DIR = root;
+  try {
+    // 0 claim → 不注入
+    assert.strictEqual(computeTaskWindowHint(root), '');
+    // 1 claim → 单任务措辞（门禁行为不变的提示）
+    const lockPath = gate.taskLockPathFor(root, dir);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        version: 1,
+        claims: { solo: { kind: 'change', tier: 'S', files: ['src/a.js'], since: 't', session: '', overlap: [] } },
+      }),
+      'utf8'
+    );
+    let hint = computeTaskWindowHint(root);
+    assert.ok(hint.startsWith('【多任务窗口】在途 1 任务：'), hint);
+    assert.ok(hint.includes('solo') && hint.includes('单任务模式'), hint);
+    assert.ok(!hint.includes('\n'), '窗口状态行必须一行');
+    // 2 claim → 任务清单 + 规则速览
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        version: 1,
+        claims: {
+          a: { kind: 'change', tier: 'S', files: ['src/a.js'], since: 't', session: '', overlap: [] },
+          b: { kind: 'spec', tier: '', files: ['src/b.js', 'src/c.js'], since: 't', session: '', overlap: [] },
+        },
+      }),
+      'utf8'
+    );
+    hint = computeTaskWindowHint(root);
+    assert.ok(hint.startsWith('【多任务窗口】2 个在途任务：'), hint);
+    assert.ok(hint.includes('a（声明 1 文件）') && hint.includes('b（声明 2 文件）'), hint);
+    for (const marker of ['禁 git commit', 'task-lock.mjs', '用户仲裁', 'pathspec']) {
+      assert.ok(hint.includes(marker), '规则速览缺少：' + marker);
+    }
+  } finally {
+    if (prevLock === undefined) delete process.env.DEV_SOP_LOCK_DIR;
+    else process.env.DEV_SOP_LOCK_DIR = prevLock;
+    if (prevProj === undefined) delete process.env.ZCODE_PROJECT_DIR;
+    else process.env.ZCODE_PROJECT_DIR = prevProj;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('decideInjection：windowHint 同 phaseHint 拼接（首轮全文与一行提醒均带）；空 windowHint 旧文案逐字符不变（闩锁回归）', () => {
+  const win = '【多任务窗口】2 个在途任务：a、b';
+  const full = decideInjection('t1', false, '', '', win);
+  assert.ok(full.text.endsWith('\n' + win), '首轮全文末尾未追加窗口行');
+  const rem = decideInjection('t1', true, '', '', win);
+  assert.ok(rem.text.endsWith('\n' + win), '一行提醒末尾未追加窗口行');
+  // 空 windowHint：与旧文案逐字符一致（无锁项目回归）
+  assert.strictEqual(decideInjection('t1', false, '').text, CONTEXT_TEXT + LATCH_NOTICE);
+  assert.strictEqual(decideInjection('t1', true, '').text, REMINDER_TEXT);
 });
 
 // ---- staleLatchFiles / cleanStaleLatches：48h 清理 ----

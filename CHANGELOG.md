@@ -1,5 +1,25 @@
 # 更新日志
 
+## [1.13.0] - 2026-12-06
+
+### 变更
+
+- **多任务并发执行**（`hooks/gate.js`）：新任务文件锁 `~/.zcode/hooks/dev-sop-tasklock-<projHash>.json`（按项目路径哈希键控——同仓库跨会话/多窗口同样受保护）。编码类 Agent 委派自动登记 slug+声明文件（S/M 变更单取 prompt 内联 changed-files，L 取盘上 spec code-files+ui-files；同 slug 重发幂等）；声明文件相交 → 委派转 `permissionDecision: ask` 用户仲裁（出路三选一写进理由）；已闭环任务（accept 标记 / review-report pass / S 级 lint 干净）惰性自动释放。多任务窗口（≥2 存活 claim）激活三道强制：业务/UI 写入须在声明并集内、Bash opaque 写入痕迹 fail-closed、git commit/stash/reset/checkout/restore/clean 一律拒绝（命令位锚定，含 `git -C` 变体与管道段）；在途 ≤1 时门禁行为与 v1.12.0 逐字节一致（存量测试零回归）
+- **引导式门禁**：deny/ask/block 理由**双通道送达**（stdout JSON + stderr——修复拦截理由不达模型、只能自行摸索的问题）；UserPromptSubmit 每轮注入【多任务窗口】状态行（1 任务=单任务措辞、≥2=任务清单+规则速览，`computeTaskWindowHint`）；Stop 聚合教学（一次列出全部未闭环项+下一步，单项文案与 v1.12.0 逐字节一致）；AGENT/DENY/BASH_WRITE 文案按「现状→为什么→出路」补强（含命令级出路）
+- **researcher 只读调研代理**（`agents/researcher.md`）：仅 WebSearch/WebFetch/Read，双条件放行（类型名含 researcher + prompt 首行 `RESEARCHER-READONLY`），输出带来源结构化纪要（官方文档vs社区/待验证）；主会话角色收敛为分发+批准关口+聚合汇报（SKILL 阶段 0.8、stages-detail 第 1.6 节，含任务表/并行调度/聚合汇报三模板与排障）
+- **运维与状态**：新增 `scripts/task-lock.mjs`（list/prune/release/acquire，acquire 供用户批准交集写入后 overlap 留痕）；flow-status 表新增「锁」列；CONTEXT_TEXT 第 13 条、REMINDER_TEXT 同步（计数十一→十三）
+
+### 背景
+
+- 门禁状态原本项目级全局（任一 approved spec 解锁全部业务文件写入、code-files 不在写入时强制），多任务并发会互相践踏；8.3 的 WIP commit 冻结基线是单任务假设
+- 实证：deny() 只写 stdout，ZCode 拦截展示面读 stderr，模型收不到拦截理由（"hook error: No stderr output"），只能翻源码摸索正确行为
+- 规格见 docs/specs/concurrent-tasks.md（验收 A1-A8）；测试新增 `test/task-lock.test.js`（11 用例），全量回归见 docs/specs/concurrent-tasks.test-report.json
+
+### 说明
+
+- 已知上限：并行子代理同时过钩子时锁读-改-写存在毫秒级竞态窗口（tmp+rename 原子替换缓解）；用户批准的交集写入需主会话补跑 `task-lock.mjs acquire` 留痕（overlap 字段）；`tools` 无法限制 Bash 具体用法（v1.12.0 已知上限沿用）
+- 重装/更新插件（1.13.0）后钩子才生效
+
 ## [1.12.0] - 2026-11-25
 
 ### 变更

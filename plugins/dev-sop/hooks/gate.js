@@ -8,10 +8,13 @@ const path = require('path');
 const DENY_REASON =
   '当前项目没有已批准的规格文档（docs/specs/ 下缺少 status: approved 的 spec），' +
   '请先运行 /spec 完成需求澄清访谈→联网调研→方案审批，' +
-  '或在项目根创建 .dev-sop-skip 文件临时跳过门禁。';
+  '或在项目根创建 .dev-sop-skip 文件临时跳过门禁。' +
+  '小改动出路：S 级快速通道（≤2 文件且净变更<30 行）经单问批准写变更单 docs/changes/<slug>.md 即解锁。';
 
 const AGENT_DENY_REASON =
   '委派任务前请先走 /spec 流程：产出规格文档（docs/specs/）与任务书（docs/tasks/）并在委派 prompt 中引用其路径。' +
+  '出路：①L 级走 /spec 全量流程后引用 docs/specs/<slug>.md；②S/M 级经单问批准产出变更单后引用 docs/changes/<slug>.md；' +
+  '③只读勘探/调研改委派 dev-sop:prospector / dev-sop:researcher（prompt 首行标记，无需 docs 引用）。' +
   '注意：实际写入代码文件仍受 Write/Edit 层门禁约束（需 status: approved；UI 文件另需 wireframe: approved）。';
 
 // v1.5.0 执行书硬门禁：编码类委派缺执行书引用时的拒绝原因（规格 2.3 原文；
@@ -29,7 +32,8 @@ const UI_DENY_REASON =
 const BASH_WRITE_DENY_REASON =
   '检测到疑似文件写入的命令，已按文件门禁校验；' +
   '合法写入需已批准的变更单/spec，或调整命令避免歧义。' +
-  '涉及 UI 文件的写入需 wireframe: approved（见 Write/Edit 门禁）';
+  '涉及 UI 文件的写入需 wireframe: approved（见 Write/Edit 门禁）。' +
+  '出路：拆开命令让写入目标显式可见，或先确认已有 approved 变更单/spec（docs/changes/、docs/specs/）。';
 
 const AGENT_TOOLS = new Set(['Agent', 'Task']);
 
@@ -408,6 +412,312 @@ function isProspectorDelegation(payload) {
     .split(/\r?\n/, 1)[0]
     .trim();
   return firstLine === 'PROSPECTOR-READONLY';
+}
+
+// ---- v1.13.0 researcher 只读调研放行（规格 docs/specs/concurrent-tasks.md 2.5，双条件仿 prospector）----
+const RESEARCHER_MARKER = 'RESEARCHER-READONLY';
+
+function isResearcherDelegation(payload) {
+  const sub = getSubagentType(payload);
+  if (!sub.includes('researcher')) return false;
+  const firstLine = String(getAgentPrompt(payload) || '')
+    .trim()
+    .split(/\r?\n/, 1)[0]
+    .trim();
+  return firstLine === RESEARCHER_MARKER;
+}
+
+// ---- v1.13.0 任务文件锁与多任务窗口（规格 docs/specs/concurrent-tasks.md 2.2-2.4）----
+// 项目级键控：projHash = sha1(项目根绝对路径小写归一) 前 12 位，同仓库跨会话/多窗口
+// 同样受保护。锁文件 <lockDir>/dev-sop-tasklock-<projHash>.json；lockDir 优先取
+// env DEV_SOP_LOCK_DIR（测试隔离），默认 ~/.zcode/hooks。写入用 tmp+rename 原子替换。
+// 闭环谓词复用 accept-check 导出（惰性 require，避免加载期循环依赖）。
+const crypto = require('crypto');
+
+const TASK_LOCK_PREFIX = 'dev-sop-tasklock-';
+const GIT_WINDOW_SUBCOMMANDS = new Set(['commit', 'stash', 'reset', 'checkout', 'restore', 'clean']);
+const GIT_GLOBAL_FLAGS_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--exec-path', '--namespace']);
+
+function lockDirFor() {
+  return process.env.DEV_SOP_LOCK_DIR || path.join(os.homedir(), '.zcode', 'hooks');
+}
+
+function taskLockPathFor(projectRoot, lockDir) {
+  const norm = String(path.resolve(projectRoot)).replace(/\\/g, '/').toLowerCase();
+  const hash = crypto.createHash('sha1').update(norm).digest('hex').slice(0, 12);
+  return path.join(lockDir || lockDirFor(), TASK_LOCK_PREFIX + hash + '.json');
+}
+
+// 读锁：缺失/损坏/结构不符一律按空锁处理（读侧 fail-open，判定语义由各调用点决定）
+function readTaskLock(lockPath) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (raw && typeof raw === 'object' && raw.claims && typeof raw.claims === 'object') {
+      return { version: 1, claims: raw.claims };
+    }
+  } catch (e) {
+    // 缺失/损坏按空锁
+  }
+  return { version: 1, claims: {} };
+}
+
+function writeTaskLock(lockPath, lock) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const tmp = lockPath + '.tmp-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(lock, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, lockPath);
+}
+
+// 任务闭环谓词（规格 2.2）：accept 标记有效 / 对应目录 review-report 通过 / tier S 且
+// lint 干净 → 已闭环（锁可释放）。任何异常按未闭环处理（保留锁，安全侧）。
+function taskClaimClosed(projectRoot, claim) {
+  try {
+    const ac = require('./accept-check.js'); // 惰性 require：accept-check 加载期不依赖 gate
+    const slug = claim && claim.slug;
+    if (!slug) return false;
+    if (ac.findAcceptMarker(projectRoot, slug).ok) return true;
+    const dir = claim.kind === 'change' ? 'changes' : 'specs';
+    if (ac.checkReviewReport(path.join(projectRoot, 'docs', dir, slug + '.review-report.json')) === null) return true;
+    if (
+      String(claim.tier || '').toUpperCase() === 'S' &&
+      ac.checkLintReport(path.join(projectRoot, 'docs', 'changes', slug + '.lint-report.json')).clean
+    ) {
+      return true;
+    }
+  } catch (e) {
+    // fail-closed 方向：判未闭环
+  }
+  return false;
+}
+
+// 读取并惰性清理（内存态供判定；持久化清理仅 acquireTaskLock 与 task-lock.mjs prune）
+function readActiveClaims(projectRoot, lockDir) {
+  const lockPath = taskLockPathFor(projectRoot, lockDir);
+  const lock = readTaskLock(lockPath);
+  const claims = {};
+  for (const slug of Object.keys(lock.claims)) {
+    const claim = Object.assign({ slug: slug }, lock.claims[slug]);
+    if (!taskClaimClosed(projectRoot, claim)) claims[slug] = claim;
+  }
+  return { lockPath: lockPath, lock: lock, claims: claims };
+}
+
+function activeClaimCount(claims) {
+  return Object.keys(claims || {}).length;
+}
+
+// 归一化：项目根相对 + 正斜杠 + 小写（规格 2.3 比对口径；绝对路径先相对化）
+function normalizeClaimPath(p, projectRoot) {
+  let s = String(p == null ? '' : p).replace(/\\/g, '/');
+  if (projectRoot && s) {
+    const rootNorm = String(path.resolve(projectRoot)).replace(/\\/g, '/');
+    if (s.toLowerCase().startsWith(rootNorm.toLowerCase() + '/')) {
+      s = s.slice(rootNorm.length + 1);
+    }
+  }
+  return s.toLowerCase();
+}
+
+// 并发窗口判定：absFile 是否落在任一存活 claim 的声明文件清单内
+function isFileClaimed(absFile, projectRoot, claims) {
+  const rel = normalizeClaimPath(path.relative(path.resolve(projectRoot), absFile), null);
+  for (const slug of Object.keys(claims || {})) {
+    for (const f of (claims[slug].files || [])) {
+      if (normalizeClaimPath(f, projectRoot) === rel) return true;
+    }
+  }
+  return false;
+}
+
+// 编码委派解析：slug/kind/tier/files（规格 2.2 parseDelegationTask）
+const CHANGE_PATH_RE = /docs[\/\\]changes[\/\\]([\w\-\/\u4e00-\u9fa5]+)\.md(?!\w)/i;
+const SPEC_PATH_RE = /docs[\/\\]specs[\/\\]([\w\-\/\u4e00-\u9fa5]+)\.md(?!\w)/i;
+const TASKEXEC_PATH_RE = /docs[\/\\]tasks[\/\\]([\w\-\/\u4e00-\u9fa5]+)-exec\.md(?!\w)/i;
+
+function fmFieldLine(text, key) {
+  const m = new RegExp('^' + key + '\\s*:\\s*(.+)$', 'mi').exec(String(text || ''));
+  return m ? m[1] : null;
+}
+
+function filesFromListValue(raw) {
+  return splitFileListValue(raw).filter((f) => f.toLowerCase() !== 'none');
+}
+
+function parseDelegationTask(prompt, projectRoot) {
+  const text = String(prompt || '');
+  let slug = null;
+  let kind = '';
+  let m = CHANGE_PATH_RE.exec(text);
+  if (m) {
+    slug = m[1];
+    kind = 'change';
+  }
+  if (!slug) {
+    m = SPEC_PATH_RE.exec(text);
+    if (m) {
+      slug = m[1];
+      kind = 'spec';
+    }
+  }
+  if (!slug) {
+    m = TASKEXEC_PATH_RE.exec(text);
+    if (m) {
+      slug = m[1];
+      kind = existsSyncSafe(path.join(projectRoot, 'docs', 'changes', slug + '.md')) ? 'change' : 'spec';
+    }
+  }
+  if (!slug) return null;
+  let diskChange = '';
+  let diskSpec = '';
+  try {
+    diskChange = fs.readFileSync(path.join(projectRoot, 'docs', 'changes', slug + '.md'), 'utf8');
+  } catch (e) {
+    diskChange = '';
+  }
+  try {
+    diskSpec = fs.readFileSync(path.join(projectRoot, 'docs', 'specs', slug + '.md'), 'utf8');
+  } catch (e) {
+    diskSpec = '';
+  }
+  const tier = String(fmFieldLine(diskChange, 'tier') || fmFieldLine(text, 'tier') || '').trim().toUpperCase();
+  let files = [];
+  if (kind === 'change') {
+    // 变更单随 prompt 逐字附上（单轮三步），内联优先；回退盘上 frontmatter
+    files = filesFromListValue(fmFieldLine(text, 'changed-files') || fmFieldLine(diskChange, 'changed-files'));
+  } else {
+    // L 级 spec 批准后必在盘上，盘上优先；回退 prompt 内联
+    files = filesFromListValue(fmFieldLine(diskSpec, 'code-files') || fmFieldLine(text, 'code-files'))
+      .concat(filesFromListValue(fmFieldLine(diskSpec, 'ui-files') || fmFieldLine(text, 'ui-files')));
+  }
+  return { slug: slug, kind: kind, tier: tier, files: files };
+}
+
+// 冲突检测：新声明文件与任一其他存活 claim 的交集（slug 相同视为重发，不算冲突）
+function findClaimConflicts(files, claims, ownSlug, projectRoot) {
+  const mine = (files || []).map((f) => normalizeClaimPath(f, projectRoot));
+  const conflicts = [];
+  for (const slug of Object.keys(claims || {})) {
+    if (slug === ownSlug) continue;
+    const hit = (claims[slug].files || []).filter((f) => mine.indexOf(normalizeClaimPath(f, projectRoot)) !== -1);
+    if (hit.length > 0) conflicts.push({ slug: slug, files: hit });
+  }
+  return conflicts;
+}
+
+// acquire：读锁→惰性清理→冲突（ask）/无法证明不相交（deny，仅当有他任务在途）→写 claim。
+// 返回 { action: 'allow'|'ask'|'deny', reason, conflicts?, claims }；写失败且有他任务在途
+// → deny（fail-closed），单独在途 → allow（单任务行为与 v1.12.0 一致）。
+function acquireTaskLock(projectRoot, lockDir, task, sessionId) {
+  const active = readActiveClaims(projectRoot, lockDir);
+  const others = activeClaimCount(active.claims);
+  const files = (task && task.files) || [];
+  const slug = (task && task.slug) || '<unknown>';
+  if (files.length === 0) {
+    if (others === 0) {
+      return { action: 'allow', reason: 'tasklock skip: no parseable declared files', claims: active.claims };
+    }
+    return {
+      action: 'deny',
+      reason:
+        '无法解析本次编码委派的目标文件清单（变更单 changed-files / spec code-files 均缺失），' +
+        '而当前有 ' + others + ' 个在途任务持锁——无法证明与它们不冲突（fail-closed）。' +
+        '出路：①在变更单或 spec frontmatter 声明 changed-files / code-files 后重发本委派；' +
+        '②或等在途任务闭环后重发（查询：node scripts/task-lock.mjs list）。',
+      claims: active.claims,
+    };
+  }
+  const conflicts = findClaimConflicts(files, active.claims, slug, projectRoot);
+  if (conflicts.length > 0) {
+    const desc = conflicts
+      .map((c) => c.slug + ' 声明 ' + ((active.claims[c.slug].files || []).length) + ' 文件，交集：' + c.files.join('、'))
+      .join('；');
+    return {
+      action: 'ask',
+      reason:
+        '多任务文件冲突：本次任务 ' + slug + ' 与在途任务 ' + desc + '。' +
+        '并发写同一文件会互相覆盖、执行书锚点失效。出路（请用户选择）：' +
+        '①等在途任务定稿闭环后重发本委派；②将相交任务合并为一份变更单；' +
+        '③在途任务已确认中止时，运行 node scripts/task-lock.mjs release ' + conflicts[0].slug + ' 释放后重发。',
+      conflicts: conflicts,
+      claims: active.claims,
+    };
+  }
+  const lock = active.lock;
+  lock.claims[slug] = {
+    kind: (task && task.kind) || 'spec',
+    tier: (task && task.tier) || '',
+    files: files,
+    since: new Date().toISOString(),
+    session: sessionId || '',
+    overlap: [],
+  };
+  try {
+    writeTaskLock(active.lockPath, lock);
+  } catch (e) {
+    if (others > 0) {
+      return {
+        action: 'deny',
+        reason:
+          '任务文件锁写入失败（' + (e && e.message) + '），且有 ' + others + ' 个在途任务——无法安全登记本任务。' +
+          '出路：重试本委派；仍失败时用 node scripts/task-lock.mjs list 排查锁目录权限。',
+        claims: active.claims,
+      };
+    }
+    return { action: 'allow', reason: 'tasklock write failed (single-task, fail-open): ' + (e && e.message), claims: active.claims };
+  }
+  return { action: 'allow', reason: 'tasklock acquired: ' + slug + ' (' + files.length + ' files)', claims: lock.claims };
+}
+
+// git 窗口禁令（规格 2.4）：段首命令位锚定识别 git 写型子命令（容忍 -C/-c/--git-dir 等
+// 带值全局旗标与无值旗标）；句中提及（如 echo "git commit"）不命中。
+function gitWindowViolation(command) {
+  const split = splitCommands(String(command || ''));
+  for (const rawSeg of split.parts) {
+    const tokens = tokenizeBashSegment(rawSeg.trim());
+    if (tokens.length === 0) continue;
+    const head = tokens[0].text.replace(/^\(+/, '').toLowerCase();
+    if (head !== 'git') continue;
+    let i = 1;
+    while (i < tokens.length) {
+      const t = tokens[i].text;
+      if (GIT_GLOBAL_FLAGS_WITH_VALUE.has(t)) {
+        i += 2;
+        continue;
+      }
+      if (t === '--no-pager' || t === '-q' || t === '--quiet' || t === '--literal-pathspecs') {
+        i += 1;
+        continue;
+      }
+      if (t.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      if (GIT_WINDOW_SUBCOMMANDS.has(t.toLowerCase())) return true;
+      break; // 子命令位已确定且非写型 → 本段安全，继续看下一段（如 git add . && git commit）
+    }
+  }
+  return false;
+}
+
+const GIT_WINDOW_DENY_REASON =
+  '多任务窗口 git 禁令：当前有 ≥2 个编码任务在途，git commit/stash/reset/checkout/restore/clean ' +
+  '会波及其他任务未提交的工作区（提交混入他任务文件、stash/checkout 直接破坏现场）。' +
+  '出路：①查看类照常（git status/diff/log）；②本任务审查用 git diff -- <该任务声明文件>；' +
+  '③定稿提交等窗口收窄（在途 ≤1，node scripts/task-lock.mjs list）后按任务 pathspec 串行执行。';
+
+const OPAQUE_WINDOW_DENY_REASON =
+  '多任务窗口写范围拦截：当前有 ≥2 个编码任务在途，本条 Bash 命令含无法解析目标的写入痕迹' +
+  '（heredoc / 解释器执行 / $(...) 等），无法证明写入落在任务声明文件内。' +
+  '出路：①把命令拆开、让每个写入目标显式可见（如分开的 node script.js --out <路径>）；' +
+  '②或等窗口收窄（在途 ≤1）后执行；node scripts/task-lock.mjs list 可查在途任务。';
+
+function taskScopeDenyReason(rawFile, count) {
+  return (
+    '多任务窗口写范围拦截：当前 ' + count + ' 个编码任务在途（任务文件锁），文件 ' + rawFile +
+    ' 不在任何任务的声明文件清单内——并发期间范围外写入可能与其他任务冲突。' +
+    '出路：①该写入属于本任务时，把文件补进对应变更单 changed-files（或 spec code-files/ui-files）后重试；' +
+    '②属于其他任务时由该任务执行；③窗口收窄（在途 ≤1，node scripts/task-lock.mjs list）后无此限制。'
+  );
 }
 
 // ---- v1.12.0 reviewer 委派清单硬门禁（变更单 docs/changes/reviewer-diff-scope.md）----
@@ -838,6 +1148,8 @@ function getBashCommand(payload) {
   return null;
 }
 
+// v1.13.0 引导式门禁：拒绝/仲裁理由双通道送达——stdout JSON（协议正道）+ stderr 同文
+//（ZCode 拦截展示面读 stderr；v1.12.0 及以前仅写 stdout，理由不达模型，只能自行摸索）。
 function deny(reason) {
   const out = {
     hookSpecificOutput: {
@@ -847,7 +1159,23 @@ function deny(reason) {
     },
   };
   process.stdout.write(JSON.stringify(out) + '\n');
+  process.stderr.write('[dev-sop] ' + reason + '\n');
   return 2;
+}
+
+// v1.13.0 冲突类判定升级用户仲裁（PreToolUse permissionDecision: ask）：
+// 理由双通道送达，出路选项写进理由，由用户拍板而非 AI 自行猜测。
+function askArbitrate(reason) {
+  const out = {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: reason,
+    },
+  };
+  process.stdout.write(JSON.stringify(out) + '\n');
+  process.stderr.write('[dev-sop][需用户仲裁] ' + reason + '\n');
+  return 0;
 }
 
 async function main() {
@@ -911,6 +1239,18 @@ async function main() {
       appendLog('PreToolUse', toolName, '(agent)', 'error', 'scan subagent_type: ' + (e && e.message) + ' (fail-closed)');
     }
 
+    // ---- v1.13.0 researcher 只读调研放行（双条件，同 prospector 形态，置于 docs 引用判定之前）----
+    try {
+      if (isResearcherDelegation(payload)) {
+        appendLog('PreToolUse', toolName, '(agent)', 'allow', 'researcher-readonly');
+        return 0;
+      }
+    } catch (e) {
+      // fail-closed：判定异常视为非 researcher，继续走常规判定链
+      process.stderr.write('[dev-sop] failed to scan researcher delegation: ' + (e && e.message) + '\n');
+      appendLog('PreToolUse', toolName, '(agent)', 'error', 'scan researcher: ' + (e && e.message) + ' (fail-closed)');
+    }
+
     let promptText = '';
     try {
       promptText = getAgentPrompt(payload);
@@ -970,7 +1310,27 @@ async function main() {
       return 0;
     }
     if (execPlanOk) {
-      appendLog('PreToolUse', toolName, '(agent)', 'allow', 'exec-plan reference or exempt marker');
+      // ---- v1.13.0 任务文件锁：编码类委派 acquire（冲突→ask 仲裁；范围不可解析且有他任务→deny）----
+      let acquireNote = '';
+      try {
+        if (isCodingDelegation(promptText) && !EXEC_PLAN_EXEMPT_RE.test(promptText)) {
+          const task = parseDelegationTask(promptText, projectRoot);
+          const acquire = acquireTaskLock(projectRoot, undefined, task, CURRENT_SESSION_ID);
+          if (acquire.action === 'ask') {
+            appendLog('PreToolUse', toolName, '(agent)', 'ask', 'tasklock conflict (user arbitration)');
+            return askArbitrate(acquire.reason);
+          }
+          if (acquire.action === 'deny') {
+            appendLog('PreToolUse', toolName, '(agent)', 'deny', 'tasklock fail-closed: ' + acquire.reason.slice(0, 100));
+            return deny(acquire.reason);
+          }
+          acquireNote = '; ' + acquire.reason;
+        }
+      } catch (e) {
+        // 锁链异常 fail-open：不阻断委派，日志记录
+        appendLog('PreToolUse', toolName, '(agent)', 'error', 'tasklock acquire: ' + (e && e.message));
+      }
+      appendLog('PreToolUse', toolName, '(agent)', 'allow', 'exec-plan reference or exempt marker' + acquireNote);
       // 审查修复轮 P1（规格 2.4）：编码类委派 → touch 本会话（软门禁覆盖委派模式）；
       // exec-plan: exempt 与非编码委派不记（fail-open，异常吞）。
       try {
@@ -1025,6 +1385,18 @@ async function main() {
       process.stderr.write('[dev-sop] failed to parse bash command: ' + (e && e.message) + '\n');
       appendLog('PreToolUse', 'Bash', command.slice(0, 120), 'error', 'parse bash: ' + (e && e.message));
       return 0;
+    }
+    // ---- v1.13.0 git 窗口禁令（规格 2.4）：≥2 存活编码 claim 时拒绝 git 写型子命令 ----
+    try {
+      const gitRoot = findProjectRoot(path.join(process.cwd(), '__dev_sop_probe__'));
+      const gitWindowClaims = readActiveClaims(gitRoot).claims;
+      if (activeClaimCount(gitWindowClaims) >= 2 && gitWindowViolation(command)) {
+        appendLog('PreToolUse', 'Bash', command.slice(0, 120), 'deny', 'tasklock window: git write subcommand');
+        return deny(GIT_WINDOW_DENY_REASON);
+      }
+    } catch (e) {
+      // 读锁异常 fail-open：不因锁故障阻断非 git 命令
+      appendLog('PreToolUse', 'Bash', command.slice(0, 120), 'error', 'tasklock window check: ' + (e && e.message));
     }
     // 修复轮2（fail-closed）：非空目标集（含 opaque、含任何未能确证为安全的写入痕迹）
     // → 完整门禁链（同 Write/Edit：白名单路径豁免→skip→变更单→approved spec→UI 门禁），
@@ -1096,6 +1468,19 @@ function gateFileWrite(toolName, rawFile) {
     return 0;
   }
 
+  // ---- v1.13.0 并发窗口写范围（规格 2.3）：存活编码 claim ≥2 时，业务/UI 写入须在声明并集内 ----
+  // 读锁异常 fail-open（窗口判定退化，行为与 v1.12.0 一致）。
+  let windowClaims = null;
+  try {
+    windowClaims = readActiveClaims(projectRoot).claims;
+  } catch (e) {
+    windowClaims = null;
+  }
+  if (windowClaims && activeClaimCount(windowClaims) >= 2 && !isFileClaimed(absFile, projectRoot, windowClaims)) {
+    appendLog('PreToolUse', toolName, rawFile, 'deny', 'tasklock scope: file outside claimed union');
+    return deny(taskScopeDenyReason(rawFile, activeClaimCount(windowClaims)));
+  }
+
   // ---- UI hard gate ----
   if (isUiFilePath(rawFile)) {
     let wireframe = false;
@@ -1165,6 +1550,18 @@ function gateBashWriteCommand(toolName, command) {
     return 0;
   }
 
+  // ---- v1.13.0 并发窗口：opaque 写入无法证明范围 → fail-closed（规格 2.3）----
+  let opaqueWindowClaims = null;
+  try {
+    opaqueWindowClaims = readActiveClaims(projectRoot).claims;
+  } catch (e) {
+    opaqueWindowClaims = null;
+  }
+  if (opaqueWindowClaims && activeClaimCount(opaqueWindowClaims) >= 2) {
+    appendLog('PreToolUse', toolName, command.slice(0, 120), 'deny', 'tasklock window: opaque write');
+    return deny(OPAQUE_WINDOW_DENY_REASON);
+  }
+
   // ---- 变更单解锁（v1.4.0 分级路由）：S/M 快速通道的 approved 变更单同级放行 ----
   let approvedChangeNote = null;
   try {
@@ -1228,4 +1625,26 @@ module.exports = {
   EXEC_PLAN_DENY_REASON,
   parseBashWriteTargets,
   BASH_WRITE_OPAQUE,
+  // ---- v1.13.0 多任务并发 + 引导式门禁（规格 docs/specs/concurrent-tasks.md）----
+  isResearcherDelegation,
+  RESEARCHER_MARKER,
+  TASK_LOCK_PREFIX,
+  lockDirFor,
+  taskLockPathFor,
+  readTaskLock,
+  writeTaskLock,
+  taskClaimClosed,
+  readActiveClaims,
+  activeClaimCount,
+  normalizeClaimPath,
+  isFileClaimed,
+  parseDelegationTask,
+  findClaimConflicts,
+  acquireTaskLock,
+  gitWindowViolation,
+  GIT_WINDOW_SUBCOMMANDS,
+  GIT_WINDOW_DENY_REASON,
+  OPAQUE_WINDOW_DENY_REASON,
+  taskScopeDenyReason,
+  gateFileWrite,
 };
