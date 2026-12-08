@@ -1,6 +1,6 @@
-# dev-sop：开发 SOP 门禁（v1.13.0）
+# dev-sop：开发 SOP 门禁（v1.14.0）
 
-让 AI 像专业工程师一样先问清需求、查证方案、线框确认、量化验收，再动代码。v1.4.0 起引入**变更分级路由**：流程重量与风险成正比——S 快速通道（单问批准+变更单）／M 精简四步／L 全量流程，判据与流程见 `references/stages-detail.md` 第 1 节。v1.5.0 起引入**执行书硬门禁**：编码类 Agent 委派必须附主会话亲自勘探（Read/Grep）产出的执行书 `docs/tasks/<slug>-exec.md`（文本级精确 old→new + 每步验证命令与预期输出；S 级并入变更单改动清单），code-worker 零思考纯执行、不匹配即停报；非编码任务或用户明确豁免标 `exec-plan: exempt`。v1.6.0 起实现委派**单轮三步**（worker 同一轮完成落盘执行书+机械应用+验证，不再拆"写单/执行"两轮），S 级**快审瘦身**（采信执行回报、不复跑测试），冒烟与快审同时间片**并行**。v1.7.0 起**补丁直改**：主会话勘探后生成确定性补丁脚本（前置/后置断言，失败即 exit 1 打印 ±3 行上下文）嵌入执行书，code-worker 一条 Bash 原样执行"执行命令"——把"改文件"从 LLM 手里拿走（worker 段 <40s）；`patch-mode: edit` 备选走定向 Read+最短唯一锚点；`gate.js` 同步新增 Bash 写模式检测（`echo >`/`sed -i`/`tee`/`git apply` 写代码文件同样过门禁）。v1.10.0 起**审查提速**：review-lint 升格为机器硬门禁（`--out` 产出 `<slug>.lint-report.json`，violations=0 才能进审查链，accept 标记不可豁免；新增 exec-missing / test-cmd-empty / lint-stale 三条规则），AI 审按风险分级（**S 级 lint 结案免审 / M 级快审 diff-only、工具预算 ≤10、不复跑测试 / L 级全审**），用户验收标记 `<slug>-accept.md` 成为一等结案路径。v1.11.0 起**跨会话上下文账本**：项目 docs/context/ 五卡账本（INDEX/ACTIVE/DECISIONS/CODEMAP/GOTCHAS），新会话首轮只注入索引（≤1.5KB、独立账本闩锁、非开发意图也注入），卡片按需读取；docs/context/ 入 gate 白名单主会话直写，代码写入触点 + Stop 软门禁催落盘一次；无账本项目行为与 v1.10.3 逐字节一致（回归测试锁定）。v1.13.0 起**多任务并发执行 + 引导式门禁**：主会话收敛为分发器+批准关口+汇报者（新增只读联网调研代理 `dev-sop:researcher`），编码委派自动登记**任务文件锁**（项目级键控，跨会话/多窗口同仓库同样受保护；声明文件相交时钩子转用户仲裁），多任务窗口（≥2 在途）内只可写各自声明文件、禁 git 写型子命令、审查 diff 按任务 pathspec；拒绝/仲裁理由双通道送达（stdout JSON + stderr，修复拦截理由不达模型的问题），每轮注入【多任务窗口】状态行，Stop 聚合列出全部未闭环项——拦截即教学（现状→为什么→出路），先教后拦。
+让 AI 像专业工程师一样先问清需求、查证方案、线框确认、量化验收，再动代码。v1.4.0 起引入**变更分级路由**：流程重量与风险成正比——S 快速通道（单问批准+变更单）／M 精简四步／L 全量流程，判据与流程见 `references/stages-detail.md` 第 1 节。v1.5.0 起引入**执行书硬门禁**：编码类 Agent 委派必须附主会话亲自勘探（Read/Grep）产出的执行书 `docs/tasks/<slug>-exec.md`（文本级精确 old→new + 每步验证命令与预期输出；S 级并入变更单改动清单），code-worker 零思考纯执行、不匹配即停报；非编码任务或用户明确豁免标 `exec-plan: exempt`。v1.6.0 起实现委派**单轮三步**（worker 同一轮完成落盘执行书+机械应用+验证，不再拆"写单/执行"两轮），S 级**快审瘦身**（采信执行回报、不复跑测试），冒烟与快审同时间片**并行**。v1.7.0 起**补丁直改**：主会话勘探后生成确定性补丁脚本（前置/后置断言，失败即 exit 1 打印 ±3 行上下文）嵌入执行书，code-worker 一条 Bash 原样执行"执行命令"——把"改文件"从 LLM 手里拿走（worker 段 <40s）；`patch-mode: edit` 备选走定向 Read+最短唯一锚点；`gate.js` 同步新增 Bash 写模式检测（`echo >`/`sed -i`/`tee`/`git apply` 写代码文件同样过门禁）。v1.10.0 起**审查提速**：review-lint 升格为机器硬门禁（`--out` 产出 `<slug>.lint-report.json`，violations=0 才能进审查链，accept 标记不可豁免；新增 exec-missing / test-cmd-empty / lint-stale 三条规则），AI 审按风险分级（**S 级 lint 结案免审 / M 级快审 diff-only、工具预算 ≤10、不复跑测试 / L 级全审**），用户验收标记 `<slug>-accept.md` 成为一等结案路径。v1.11.0 起**跨会话上下文账本**：项目 docs/context/ 五卡账本（INDEX/ACTIVE/DECISIONS/CODEMAP/GOTCHAS），新会话首轮只注入索引（≤1.5KB、独立账本闩锁、非开发意图也注入），卡片按需读取；docs/context/ 入 gate 白名单主会话直写，代码写入触点 + Stop 软门禁催落盘一次；无账本项目行为与 v1.10.3 逐字节一致（回归测试锁定）。v1.13.0 起**多任务并发执行 + 引导式门禁**：主会话收敛为分发器+批准关口+汇报者（新增只读联网调研代理 `dev-sop:researcher`），编码委派自动登记**任务文件锁**（项目级键控，跨会话/多窗口同仓库同样受保护；声明文件相交时钩子转用户仲裁），多任务窗口（≥2 在途）内只可写各自声明文件、禁 git 写型子命令、审查 diff 按任务 pathspec；拒绝/仲裁理由双通道送达（stdout JSON + stderr，修复拦截理由不达模型的问题），每轮注入【多任务窗口】状态行，Stop 聚合列出全部未闭环项——拦截即教学（现状→为什么→出路），先教后拦。v1.14.0 起**同文件并发写入排队**：声明文件相交的任务直接放行（overlap 留痕，不再打断用户），Edit/Write 经每文件锁自动排队串行（PostToolUse 写完释放），且强制**写前必读**——文件在他方更新后必须先 Read 最新内容再写，并发任务人人基于最新内容动手，既保留并发又不写坏文件。
 
 ## 解决什么问题
 
@@ -44,6 +44,8 @@
 > v1.12.0 reviewer 整改：reviewer 只审本次 diff（不跑测试、不起服务、不开浏览器，预算 ≤12 次工具调用，`thoughtLevel: high`，工具仅 Read/Write/Bash），只报写得出触发条件与错误后果的 P0/P1；主会话委派 prompt 固定五项（取 diff 的方式、改动文件清单、变更单/任务书路径、报告输出路径、≤3 条关注点），正文 >1500 字或条目 >10 由 gate 拒绝。背景：118 次运行实测，委派清单 >3000 字时平均 41 次工具调用 / 13.7 分钟，<1500 字时 17 次 / 6 分钟。
 >
 > v1.13.0 多任务并发：多需求拆任务表（独立并行 / 声明文件相交串行或合并，各自走 S/M/L 通道）；任务文件锁钩子强制（冲突转用户仲裁、窗口内写范围与 git 禁令、闭环惰性释放）；引导式门禁三件套——理由双通道送达、【多任务窗口】每轮状态行前置广播、Stop 聚合教学。运维：`node scripts/task-lock.mjs list | prune | release <slug>`；flow-status 表新增「锁」列。
+>
+> v1.14.0 同文件排队（实测反馈修订）：声明文件相交不再 ask 打断用户（overlap 留痕放行）；同文件并发写入由钩子自动排队——每文件锁串行（等待 ≤5s、>30s 陈旧抢占、PostToolUse 释放）+ 写前必读校验（mtime 注册表，文件被更新须先 Read 再写）；新增 PostToolUse 钩子 `hooks/file-queue.js` 维护注册表与锁释放。
 
 ## 组件清单
 
@@ -58,6 +60,7 @@
 | `hooks/lvgl-check.mjs` | LVGL C 源码静态量化校验，生成同一格式的 ui-report.json |
 | `scripts/wpf-check.mjs` | WPF XAML 静态量化审查（v1.9.0）：Canvas 重叠/越界/资源引用缺失/低对比度/硬编码尺寸占比等 error+warning 规则，支持 `--out` 生成 ui-report 通用格式 |
 | `hooks/test-guard.js` | PreToolUse on Bash 门禁：测试命令单条 ≤2 分钟、禁止后台/监听模式长跑（`references/testing-rules.md` 的强制执行器） |
+| `hooks/file-queue.js` | PostToolUse 钩子（v1.14.0）：Read/Edit/Write 后维护写前必读注册表（`dev-sop-fqstate-*.json` 记录每文件最近被观察的 mtime）；Edit/Write 写完释放同文件写锁（与 gate 的 `acquireWriteSlot` 配对 = 同文件并发写入排队串行）；全程 fail-open |
 | `references/testing-rules.md` | 内置测试纪律：测试金字塔分层、耗时硬预算、fail-fast、受影响测试选择、反冗余 |
 | `references/stages-detail.md` | 七阶段完整实施细则（v1.2.0）：SKILL 正文只留流程骨架，各阶段细则逐节下沉于此，按需查阅 |
 | `references/design-rules.md` | 内置设计规范：硬校验量化规则与软指导（Flex/Grid 优先等） |

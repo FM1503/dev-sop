@@ -29,7 +29,7 @@ const CONTEXT_TEXT =
   '10) 验收测试遵循测试纪律：金字塔分层（静态→单元→集成→浏览器，后者仅UI项且最少跑）、单命令≤2分钟显式设 timeout、整场≤10分钟、fail-fast 不重跑已绿、迭代只跑受影响测试、禁止后台/监听模式长跑；每条验收标准一个针对性测试，任务书测试计划表之外的测试禁止执行，交付前产出 <slug>.test-report.json；规格批准时 frontmatter 必须声明 code-files（逗号分隔目标代码文件；纯文档任务写 code-files: none），任务书测试计划表必须为五列：验收标准/测试层级/命令/预期输出/预计耗时；' +
   '11) 分级路由：收到开发需求先按判据定级——S（≤2 文件且净变更<30 行且无新建文件且无接口/依赖/配置变更且不涉 UI/LVGL 文件）走单问快速通道（AskUserQuestion 单问批准后写 docs/changes/<slug>.md 变更单，frontmatter status: approved + tier: S，免任务书/调研/线框/量化验收，reviewer 快审产出 docs/changes/<slug>.review-report.json），禁止小改套全流程；M（单项目内功能调整）走精简四步（1 批澄清≤3 问 + 加长变更单含 tier: M + 受影响测试单条 test-report + reviewer 快审）；L（新功能/新项目/任何 UI 或 LVGL 界面变更/跨模块）才走全量流程；判据不含 UI 文件——涉 UI 一律 ≥M 线框或 L 全量。' +
   '12) 跨会话上下文账本：项目根存在 docs/context/ 时，本会话首轮已注入其 INDEX 索引（≤1.5KB），按索引按需 Read 卡片（ACTIVE/DECISIONS/CODEMAP/GOTCHAS），禁止一次全读；任务批准后建 ACTIVE 节并回填 INDEX，实现/审查完成更新 ACTIVE，踩坑追加 GOTCHAS，关键决策追加 DECISIONS，定稿清 ACTIVE 节、结论压入 DECISIONS 并更新 INDEX；docs/context/ 属主会话直写白名单；单卡 ≤150 行，超限把最旧节移入 docs/context/archive/。' +
-  '13) 多任务并发分发（v1.13.0）：一条消息含多个需求或已有在途任务时来新需求，主会话先拆任务表（slug/tier/声明文件/依赖），声明文件相交的任务串行或合并，独立任务并行推进（各自走 S/M/L 通道、阶段可错开，同消息可并行委派 dev-sop:researcher×N 调研 / prospector 勘探 / 编码 / 审查）；编码委派过任务文件锁（声明文件相交时钩子转用户仲裁 ask）；多任务窗口（≥2 编码任务在途，每轮注入【多任务窗口】状态行）内只可写各自声明文件、禁 git commit/stash/reset/checkout/restore/clean（审查 diff 用 git diff -- <该任务声明文件>，提交待窗口收窄后按任务 pathspec 串行）；锁查询/释放：node scripts/task-lock.mjs list / release <slug>；主会话只做分发、批准关口与聚合汇报，会话结束前全部已分发任务闭环（细则 stages-detail 第 1.6 节）。';
+  '13) 多任务并发分发（v1.13.0）：一条消息含多个需求或已有在途任务时来新需求，主会话先拆任务表（slug/tier/声明文件/依赖），独立任务并行推进（各自走 S/M/L 通道、阶段可错开，同消息可并行委派 dev-sop:researcher×N 调研 / prospector 勘探 / 编码 / 审查）；编码委派登记任务文件锁（声明文件可相交，仅留痕不打断用户）；同文件并发写入自动排队（文件锁串行）且写前必读校验（文件在他方更新后须先 Read 最新内容再写，杜绝覆盖）；多任务窗口（≥2 编码任务在途，每轮注入【多任务窗口】状态行）内禁 git commit/stash/reset/checkout/restore/clean（审查 diff 用 git diff -- <该任务声明文件>，提交待窗口收窄后按任务 pathspec 串行）；锁查询/释放：node scripts/task-lock.mjs list / release <slug>；主会话只做分发、批准关口与聚合汇报，会话结束前全部已分发任务闭环（细则 stages-detail 第 1.6 节）。';
 
 // v1.2.0 闩锁常量（导出供单测校验）
 const LATCH_HOME_RELATIVE_DIR = path.join('.zcode', 'hooks');
@@ -50,7 +50,7 @@ const LEDGER_BLOCK_TRUNC = '…（截断，全文见 docs/context/INDEX.md）';
 const LEDGER_INDEX_MAX_LINES = 60;
 const REMINDER_TEXT =
   'dev-sop：十三条流程纪律已于本会话注入，继续严格遵守（关键标记：status/wireframe: approved、docs/changes 变更单与 tier S/M、' +
-  '执行书 docs/tasks/<slug>-exec.md 与 exec-plan: exempt、ui/test/review-report.json、lint-report + accept 标记、单命令≤2min、reviewer 独立审查（M 快审/S 免审）、账本 docs/context/（改过代码先落 ACTIVE）、多任务窗口（任务文件锁/禁 git 写型子命令/pathspec diff/task-lock.mjs））；细节遗忘时重读 spec 与任务书。';
+  '执行书 docs/tasks/<slug>-exec.md 与 exec-plan: exempt、ui/test/review-report.json、lint-report + accept 标记、单命令≤2min、reviewer 独立审查（M 快审/S 免审）、账本 docs/context/（改过代码先落 ACTIVE）、多任务窗口（任务文件锁/同文件写入排队+写前必读/禁 git 写型子命令/pathspec diff/task-lock.mjs））；细节遗忘时重读 spec 与任务书。';
 
 // ---- 纯函数（导出供单测；不触碰 stdin/stdout/文件系统副作用） ----
 
@@ -334,7 +334,7 @@ function computeTaskWindowHint(projectRoot) {
   }
   return (
     '【多任务窗口】' + slugs.length + ' 个在途任务：' + brief +
-    '；规则速览：新编码委派过文件锁（声明文件相交时将请用户仲裁）；只可写各自声明文件（范围外写入会被拦）；' +
+    '；规则速览：编码委派登记任务锁（声明文件可相交，不打断用户）；同文件并发写入自动排队（文件锁串行）+ 写前必读校验（文件被更新过须先 Read 最新内容再写）；' +
     '禁 git commit/stash/reset/checkout/restore/clean（审查 diff 用 git diff -- <该任务声明文件>，提交待窗口收窄后按任务 pathspec 串行）；' +
     '查询/释放锁：node scripts/task-lock.mjs list / release <slug>。'
   );

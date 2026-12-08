@@ -627,21 +627,9 @@ function acquireTaskLock(projectRoot, lockDir, task, sessionId) {
     };
   }
   const conflicts = findClaimConflicts(files, active.claims, slug, projectRoot);
-  if (conflicts.length > 0) {
-    const desc = conflicts
-      .map((c) => c.slug + ' 声明 ' + ((active.claims[c.slug].files || []).length) + ' 文件，交集：' + c.files.join('、'))
-      .join('；');
-    return {
-      action: 'ask',
-      reason:
-        '多任务文件冲突：本次任务 ' + slug + ' 与在途任务 ' + desc + '。' +
-        '并发写同一文件会互相覆盖、执行书锚点失效。出路（请用户选择）：' +
-        '①等在途任务定稿闭环后重发本委派；②将相交任务合并为一份变更单；' +
-        '③在途任务已确认中止时，运行 node scripts/task-lock.mjs release ' + conflicts[0].slug + ' 释放后重发。',
-      conflicts: conflicts,
-      claims: active.claims,
-    };
-  }
+  // v1.14.0：声明文件相交不再 ask 用户仲裁（实测打断频繁）——overlap 留痕登记后放行，
+  // 同文件并发写入由文件锁排队 + 写前必读校验兜底（acquireWriteSlot / hooks/file-queue.js）。
+  const overlap = conflicts.map((c) => c.slug);
   const lock = active.lock;
   lock.claims[slug] = {
     kind: (task && task.kind) || 'spec',
@@ -649,7 +637,7 @@ function acquireTaskLock(projectRoot, lockDir, task, sessionId) {
     files: files,
     since: new Date().toISOString(),
     session: sessionId || '',
-    overlap: [],
+    overlap: overlap,
   };
   try {
     writeTaskLock(active.lockPath, lock);
@@ -665,7 +653,14 @@ function acquireTaskLock(projectRoot, lockDir, task, sessionId) {
     }
     return { action: 'allow', reason: 'tasklock write failed (single-task, fail-open): ' + (e && e.message), claims: active.claims };
   }
-  return { action: 'allow', reason: 'tasklock acquired: ' + slug + ' (' + files.length + ' files)', claims: lock.claims };
+  return {
+    action: 'allow',
+    reason:
+      'tasklock acquired: ' + slug + ' (' + files.length + ' files' +
+      (overlap.length > 0 ? ', overlap=' + overlap.join(',') : '') + ')',
+    conflicts: conflicts,
+    claims: lock.claims,
+  };
 }
 
 // git 窗口禁令（规格 2.4）：段首命令位锚定识别 git 写型子命令（容忍 -C/-c/--git-dir 等
@@ -718,6 +713,163 @@ function taskScopeDenyReason(rawFile, count) {
     '出路：①该写入属于本任务时，把文件补进对应变更单 changed-files（或 spec code-files/ui-files）后重试；' +
     '②属于其他任务时由该任务执行；③窗口收窄（在途 ≤1，node scripts/task-lock.mjs list）后无此限制。'
   );
+}
+
+// ---- v1.14.0 同文件写入排队 + 写前必读（规格 docs/specs/concurrent-tasks.md 第 6 节修订）----
+// 实测反馈：多任务并发无法避免编辑同一文件，冲突不应打断用户（v1.13.0 的 ask 已移除）。
+// 替代机制（Edit/Write/ApplyPatch 经门禁放行后、真正写盘前）：
+//   ① 写前必读校验：fqstate 注册表记录每文件「最近被观察（Read/写后）」的 mtime，
+//      写入时若文件 mtime 与注册表不一致（他方已更新）→ deny「先 Read 最新内容再写」；
+//   ② 同文件锁排队：dev-sop-fq-<fnhash>.lock 原子创建，占用时等待 ≤FQ_WAIT_MS，
+//      >FQ_STALE_MS 视为陈旧自动抢占；锁由 PostToolUse（hooks/file-queue.js）写完释放。
+// 二者合起来 = 排队串行 + 每个写入者基于最新内容动手，杜绝同时写入写坏文件与静默覆盖。
+const FQ_LOCK_PREFIX = 'dev-sop-fq-';
+const FQ_STATE_PREFIX = 'dev-sop-fqstate-';
+const FQ_WAIT_MS = 5000;
+const FQ_STALE_MS = 30000;
+
+function fqLockPathFor(absFile, lockDir) {
+  const norm = String(path.resolve(absFile)).replace(/\\/g, '/').toLowerCase();
+  const hash = crypto.createHash('sha1').update(norm).digest('hex').slice(0, 24);
+  return path.join(lockDir || lockDirFor(), FQ_LOCK_PREFIX + hash + '.lock');
+}
+
+function fqStatePathFor(projectRoot, lockDir) {
+  const norm = String(path.resolve(projectRoot)).replace(/\\/g, '/').toLowerCase();
+  const hash = crypto.createHash('sha1').update(norm).digest('hex').slice(0, 12);
+  return path.join(lockDir || lockDirFor(), FQ_STATE_PREFIX + hash + '.json');
+}
+
+function readFqState(statePath) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (raw && typeof raw === 'object' && raw.files && typeof raw.files === 'object') {
+      return { version: 1, files: raw.files };
+    }
+  } catch (e) {
+    // 缺失/损坏按空表
+  }
+  return { version: 1, files: {} };
+}
+
+function writeFqState(statePath, state) {
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  const tmp = statePath + '.tmp-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
+  fs.renameSync(tmp, statePath);
+}
+
+// 记录「刚被观察」的 mtime（Read 后 / 写入后由 file-queue.js 调用）；fileMissing 时删除条目
+function fqRecordMtime(statePath, absFile, fileMissing) {
+  const absNorm = String(path.resolve(absFile)).replace(/\\/g, '/').toLowerCase();
+  const state = readFqState(statePath);
+  if (fileMissing) delete state.files[absNorm];
+  else {
+    let mtimeMs;
+    try {
+      mtimeMs = fs.statSync(absFile).mtimeMs;
+    } catch (e) {
+      return; // stat 失败不记录（fail-open）
+    }
+    state.files[absNorm] = { mtimeMs: mtimeMs };
+  }
+  try {
+    writeFqState(statePath, state);
+  } catch (e) {
+    // 注册表写失败不影响放行（fail-open）
+  }
+}
+
+function fqReleaseLock(lockPath) {
+  try {
+    fs.unlinkSync(lockPath);
+  } catch (e) {
+    // 已不存在：无需处理
+  }
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// 获取每文件写锁：O_EXCL 原子创建；占用时等待 waitMs（50ms 轮询），超龄 FQ_STALE_MS 抢占；
+// 非 EEXIST 异常 fail-open（锁是增强，不因锁故障阻断）。
+function acquireFileLock(lockPath, waitMs) {
+  const deadline = Date.now() + (typeof waitMs === 'number' ? waitMs : FQ_WAIT_MS);
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, since: Date.now() }) + '\n', 'utf8');
+      fs.closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') return true; // 锁目录异常等：fail-open
+    }
+    try {
+      const st = fs.statSync(lockPath);
+      if (Date.now() - st.mtimeMs > FQ_STALE_MS) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (e2) {
+          // 已被他人抢占清理：继续尝试
+        }
+        continue;
+      }
+    } catch (e) {
+      continue; // 锁刚好消失：立即重试
+    }
+    if (Date.now() >= deadline) return false;
+    sleepSync(50);
+  }
+}
+
+function FQ_STALE_REASON(rawFile) {
+  return (
+    '写前必读校验：文件 ' + rawFile + ' 在最近一次被读取/写入后已发生变化（可能被其他并发任务修改过），' +
+    '直接写入会覆盖他人改动。出路：先 Read 该文件最新内容，把你的改动合并进去后再重试本写入' +
+    '（并发任务共用此规则，人人基于最新内容动手即不会写坏）。'
+  );
+}
+
+function FQ_BUSY_REASON(rawFile) {
+  return (
+    '同文件写入排队：文件 ' + rawFile + ' 正被其他任务写入（文件锁占用，等待 ' + Math.round(FQ_WAIT_MS / 1000) +
+    ' 秒未释放）。出路：稍等片刻重试本写入（对方写完锁自动释放；写入通常仅数百毫秒）；' +
+    '重试前先 Read 最新内容再动手。'
+  );
+}
+
+// Edit/Write/ApplyPatch 门禁放行后的最后一道：写前必读校验 + 同文件锁排队。
+// 返回 0 放行（锁已持有，由 PostToolUse file-queue.js 释放）；非 0 deny（教学式理由）。
+function acquireWriteSlot(toolName, rawFile, waitMs) {
+  let absFile;
+  let projectRoot;
+  try {
+    absFile = path.resolve(rawFile);
+    projectRoot = findProjectRoot(absFile);
+  } catch (e) {
+    return 0; // 路径异常 fail-open
+  }
+  let st = null;
+  try {
+    st = fs.statSync(absFile);
+  } catch (e) {
+    st = null;
+  }
+  if (!st) return 0; // 新文件：无并发旧内容，无需排队/必读
+  const absNorm = String(absFile).replace(/\\/g, '/').toLowerCase();
+  const state = readFqState(fqStatePathFor(projectRoot));
+  const rec = state.files ? state.files[absNorm] : null;
+  if (rec && typeof rec.mtimeMs === 'number' && rec.mtimeMs !== st.mtimeMs) {
+    appendLog('PreToolUse', toolName, rawFile, 'deny', 'file-queue: stale content (mtime mismatch)');
+    return deny(FQ_STALE_REASON(rawFile));
+  }
+  const lockPath = fqLockPathFor(absFile);
+  if (!acquireFileLock(lockPath, waitMs)) {
+    appendLog('PreToolUse', toolName, rawFile, 'deny', 'file-queue: lock busy after wait');
+    return deny(FQ_BUSY_REASON(rawFile));
+  }
+  return 0;
 }
 
 // ---- v1.12.0 reviewer 委派清单硬门禁（变更单 docs/changes/reviewer-diff-scope.md）----
@@ -1163,20 +1315,7 @@ function deny(reason) {
   return 2;
 }
 
-// v1.13.0 冲突类判定升级用户仲裁（PreToolUse permissionDecision: ask）：
-// 理由双通道送达，出路选项写进理由，由用户拍板而非 AI 自行猜测。
-function askArbitrate(reason) {
-  const out = {
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'ask',
-      permissionDecisionReason: reason,
-    },
-  };
-  process.stdout.write(JSON.stringify(out) + '\n');
-  process.stderr.write('[dev-sop][需用户仲裁] ' + reason + '\n');
-  return 0;
-}
+// v1.14.0：ask 仲裁已随「同文件相交放行 + 写入排队」方案移除（保留 deny 双通道送达）。
 
 async function main() {
   let raw = '';
@@ -1310,16 +1449,12 @@ async function main() {
       return 0;
     }
     if (execPlanOk) {
-      // ---- v1.13.0 任务文件锁：编码类委派 acquire（冲突→ask 仲裁；范围不可解析且有他任务→deny）----
+      // ---- v1.13.0 任务文件锁：编码类委派 acquire（v1.14.0：相交仅 overlap 留痕，不打断用户）----
       let acquireNote = '';
       try {
         if (isCodingDelegation(promptText) && !EXEC_PLAN_EXEMPT_RE.test(promptText)) {
           const task = parseDelegationTask(promptText, projectRoot);
           const acquire = acquireTaskLock(projectRoot, undefined, task, CURRENT_SESSION_ID);
-          if (acquire.action === 'ask') {
-            appendLog('PreToolUse', toolName, '(agent)', 'ask', 'tasklock conflict (user arbitration)');
-            return askArbitrate(acquire.reason);
-          }
           if (acquire.action === 'deny') {
             appendLog('PreToolUse', toolName, '(agent)', 'deny', 'tasklock fail-closed: ' + acquire.reason.slice(0, 100));
             return deny(acquire.reason);
@@ -1435,7 +1570,11 @@ async function main() {
     appendLog('PreToolUse', toolName, '', 'allow', 'no target file');
     return 0;
   }
-  return gateFileWrite(toolName, rawFile);
+  const editRc = gateFileWrite(toolName, rawFile);
+  if (editRc !== 0) return editRc;
+  // v1.14.0：门禁放行后的最后一道——写前必读校验 + 同文件锁排队
+  //（锁由 PostToolUse hooks/file-queue.js 在写完释放；Bash 写目标不走此道，靠 mtime 必读校验兜底）
+  return acquireWriteSlot(toolName, rawFile);
 }
 
 // v1.7.0：单文件写入门禁链（Write/Edit 与 Bash 写检测共用，语义与文案完全一致）：
@@ -1647,4 +1786,17 @@ module.exports = {
   OPAQUE_WINDOW_DENY_REASON,
   taskScopeDenyReason,
   gateFileWrite,
+  // ---- v1.14.0 同文件写入排队 + 写前必读（规格第 6 节修订）----
+  FQ_LOCK_PREFIX,
+  FQ_WAIT_MS,
+  FQ_STALE_MS,
+  fqLockPathFor,
+  fqStatePathFor,
+  readFqState,
+  writeFqState,
+  fqRecordMtime,
+  fqReleaseLock,
+  acquireFileLock,
+  acquireWriteSlot,
+  findProjectRoot,
 };

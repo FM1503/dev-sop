@@ -1,5 +1,23 @@
 # 更新日志
 
+## [1.14.0] - 2026-12-08
+
+### 变更
+
+- **同文件并发写入排队（实测反馈修订）**：v1.13.0 的「声明文件相交 → ask 用户仲裁」移除——多任务并发无法避免编辑同一文件，打断用户不可接受。替代机制：`acquireTaskLock` 相交时登记 `overlap` 字段后直接放行（留痕不打断）
+- **每文件写锁串行**（`hooks/gate.js` 新增 acquireWriteSlot）：Edit/Write/ApplyPatch 经门禁放行后获取 `dev-sop-fq-<文件哈希>.lock`（O_EXCL 原子创建，占用等待 ≤5s，>30s 陈旧自动抢占），真正同时的写入逐个执行；新增 PostToolUse 钩子 **`hooks/file-queue.js`**（hooks.json 注册于 Read|Edit|Write|ApplyPatch）写完释放锁
+- **写前必读校验**：`dev-sop-fqstate-<projHash>.json` 注册表记录每文件「最近被观察（Read/写后）」的 mtime；写入前 mtime 不一致（他方已更新）→ deny「先 Read 最新内容合并改动再写」——排队公平性：人人基于最新内容动手，杜绝覆盖他人改动的静默损坏。无记录/新文件放行（兼容既有单任务流程）
+- 文档与注入同步：SKILL 阶段 0.8 / stages-detail 1.6（拆解规则改为"相交可并行，仅语义强依赖才串行"、排队机制细则）/ CONTEXT_TEXT 第 13 条 / REMINDER / 【多任务窗口】状态行（仲裁措辞 → 排队+写前必读）/ spec 增第 6 节修订
+
+### 背景
+
+- 用户实测 v1.13.0：多子智能体编辑同一文件时频繁弹授权确认；反馈"多并发无法避免编辑同文件，写前必读即可避免问题，最好搞一套编辑排队机制"
+- 测试：新增 `test/file-queue.test.js`（9 用例：锁串行/陈旧抢占/必读校验/PostToolUse 配对/main 接线 e2e），task-lock A1 用例改 overlap 语义，全量回归见 docs/specs/concurrent-tasks.test-report.json
+
+### 说明
+
+- Bash 写目标不走文件锁（无 PostToolUse 配对），靠必读校验兜底；fqstate 注册表并发读改写为最后写者胜（最坏一次多余的重读，自愈）；重装/更新插件（1.14.0）后钩子才生效
+
 ## [1.13.0] - 2026-12-06
 
 ### 变更

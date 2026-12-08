@@ -159,7 +159,7 @@ test('parseDelegationTask：变更单内联 changed-files 优先 / 回退盘上�
 
 // ---- acquireTaskLock：acquire / 冲突 ask / fail-closed（验收 A1）----
 
-test('acquireTaskLock：空锁 allow+落盘；同 slug 幂等；冲突 ask 含三条出路；空清单+他任务 deny、单独 allow skip（A1）', () => {
+test('acquireTaskLock：空锁 allow+落盘；同 slug 幂等；v1.14.0 声明文件相交 → allow 且 overlap 留痕（不打断用户，同文件写入由排队兜底）；空清单+他任务 deny、单独 allow skip（A1）', () => {
   const root = tmpDir();
   const dir = tmpDir();
   // 空锁 → allow + claim 落盘
@@ -169,19 +169,19 @@ test('acquireTaskLock：空锁 allow+落盘；同 slug 幂等；冲突 ask 含�
   // 同 slug 重发 → 幂等覆盖（不算冲突）
   r = gate.acquireTaskLock(root, dir, { slug: 'a', kind: 'change', tier: 'S', files: ['src/a1.js'] }, 's1');
   assert.strictEqual(r.action, 'allow');
-  // 声明文件相交 → ask + 三条出路
+  // v1.14.0：声明文件相交 → 不再 ask，overlap 留痕登记后放行
   r = gate.acquireTaskLock(root, dir, { slug: 'b', kind: 'change', tier: 'S', files: ['src/a1.js', 'src/b1.js'] }, 's1');
-  assert.strictEqual(r.action, 'ask');
-  assert.ok(r.reason.includes('多任务文件冲突'), 'ask 理由须点明冲突');
-  assert.ok(r.reason.includes('①等在途任务定稿'), 'ask 理由须含出路①');
-  assert.ok(r.reason.includes('②将相交任务合并'), 'ask 理由须含出路②');
-  assert.ok(r.reason.includes('③在途任务已确认中止'), 'ask 理由须含出路③');
-  assert.ok(r.reason.includes('task-lock.mjs release'), '出路③须给 release 命令');
+  assert.strictEqual(r.action, 'allow', '相交应放行（v1.14.0）');
+  assert.ok(r.reason.includes('overlap=a'), 'allow reason 须含 overlap 留痕');
   assert.strictEqual(r.conflicts[0].slug, 'a');
   assert.deepStrictEqual(r.conflicts[0].files, ['src/a1.js']);
-  // 不相交 → allow
+  // claim 落盘且 overlap 字段正确
+  const lockNow = gate.readTaskLock(gate.taskLockPathFor(root, dir));
+  assert.deepStrictEqual(lockNow.claims.b.overlap, ['a']);
+  // 不相交 → allow（无 overlap 字样）
   r = gate.acquireTaskLock(root, dir, { slug: 'c', kind: 'spec', tier: '', files: ['src/c1.js'] }, 's1');
   assert.strictEqual(r.action, 'allow');
+  assert.ok(!r.reason.includes('overlap'));
   // 空清单 + 他任务在途 → deny（fail-closed：无法证明不相交）
   r = gate.acquireTaskLock(root, dir, { slug: 'd', kind: 'change', tier: 'S', files: [] }, 's1');
   assert.strictEqual(r.action, 'deny');
@@ -287,7 +287,7 @@ test('gateFileWrite：无锁与 ≤1 claim 行为同 v1.12.0（放行）；≥2 
 
 // ---- e2e：ask / deny 双通道（spawn 真实 gate，验收 A1/A6）----
 
-test('e2e：声明文件相交的编码委派 → stdout ask JSON + stderr 同文（用户仲裁，A1/A6）', () => {
+test('e2e：声明文件相交的编码委派 → v1.14.0 直接放行（不打断用户），锁文件 overlap 留痕', () => {
   const root = tmpDir();
   const dir = tmpDir();
   w(root, 'docs/changes/taska.md', '---\nslug: taska\nstatus: approved\ntier: S\nchanged-files: src/shared.js\n---\n# a\n');
@@ -300,12 +300,11 @@ test('e2e：声明文件相交的编码委派 → stdout ask JSON + stderr 同�
     timeout: 20000,
     encoding: 'utf8',
   });
-  assert.strictEqual(r.status, 0, 'ask 应 exit 0: ' + r.stderr);
-  const j = JSON.parse(r.stdout.trim());
-  assert.strictEqual(j.hookSpecificOutput.permissionDecision, 'ask');
-  assert.ok(j.hookSpecificOutput.permissionDecisionReason.includes('多任务文件冲突'));
-  assert.ok(j.hookSpecificOutput.permissionDecisionReason.includes('taska'), '理由须点名冲突任务');
-  assert.ok((r.stderr || '').includes('需用户仲裁'), 'stderr 须含仲裁标识（双通道）');
+  assert.strictEqual(r.status, 0, '相交委派应放行 exit 0: ' + r.stderr);
+  assert.strictEqual((r.stdout || '').trim(), '', '放行不产生 deny/ask JSON');
+  const lock = gate.readTaskLock(gate.taskLockPathFor(root, dir));
+  assert.ok(lock.claims.taskb, 'taskb claim 应已登记');
+  assert.deepStrictEqual(lock.claims.taskb.overlap, ['taska'], 'overlap 须留痕指向 taska');
   fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
 });

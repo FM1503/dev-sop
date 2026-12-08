@@ -112,20 +112,20 @@
 | task-b | L | docs/specs/task-b.md（code-files 见 spec） | 依赖 task-a | 全量流程 |
 ```
 
-拆解规则：声明文件相交（同一文件被两个任务改动）的任务**串行**（后序等前序闭环）或**合并**为一份变更单；完全独立才并行。每任务各自走 S/M/L 通道，阶段可错开。
+拆解规则：声明文件可相交（v1.14.0 起同文件并发写入由钩子自动排队兜底，不打断用户）；仅存在**语义强依赖**（一个任务的行为依赖另一个的结果）时串行（后序等前序闭环）或合并为一份变更单。每任务各自走 S/M/L 通道，阶段可错开。
 
 ### 1.6.2 并行调度模板（同一条消息多 Agent 并发）
 
 - **调研并行**：每主题一个 `dev-sop:researcher`（prompt 首行 `RESEARCHER-READONLY` + 主题问题清单），同消息并发 N 个；返回纪要由主会话合并进各自 spec 的"调研结论"节。
 - **勘探并行**：每任务一个 `dev-sop:prospector`（首行 `PROSPECTOR-READONLY`），同消息并发。
-- **编码并行**：各任务编码委派逐个发出（gate 逐个过任务文件锁登记后放行）；声明文件相交的委派会被钩子转**用户仲裁**（ask），不要绕过。
+- **编码并行**：各任务编码委派逐个发出（gate 逐个登记任务文件锁后放行）；声明文件可相交（overlap 留痕，不打断用户），同文件并发写入由钩子自动排队——文件锁串行 + 写前必读校验，worker 收到排队/必读拦截时按理由重读重试即可，不需要人工介入。
 - **审查并行**：每任务闭环时委派 `dev-sop:reviewer`，diff 获取方式用 **pathspec 限定**：`git diff -- <该任务声明文件>`（多任务窗口内禁止 WIP commit 冻结基线，pathspec 即任务边界）。
 
 ### 1.6.3 多任务窗口规则（钩子强制，≥2 存活编码 claim 时激活）
 
 | 规则 | 强制点 | 拦截时出路 |
 | --- | --- | --- |
-| 编码委派过文件锁 | gate acquire：声明文件相交 → `permissionDecision: ask` 用户仲裁 | 等前序定稿 / 合并任务 / `task-lock.mjs release <slug>` |
+| 同文件并发写入排队 | Edit/Write/ApplyPatch 放行后：每文件锁串行（等待 ≤5s、>30s 陈旧自动抢占，PostToolUse `hooks/file-queue.js` 写完释放）；写前必读校验（文件 mtime 与注册表不一致 = 他方已更新） | 排队拦截：稍候重试；必读拦截：先 Read 最新内容合并改动后重写 |
 | 只可写各自声明文件 | gateFileWrite/gateBashWriteCommand 范围检查（含 UI 文件与 opaque 写入） | 补进变更单 changed-files / 归属既有任务 / 等窗口收窄 |
 | 禁 git commit/stash/reset/checkout/restore/clean | gate Bash 命令位检测（含 `git -C <path>` 变体） | 查看照常；diff 用 pathspec；提交等窗口收窄后按任务 pathspec 串行 |
 | Stop 全闭环 | accept-check 聚合（一次列出全部未闭环项，每项带下一步） | 逐项闭环；续作靠 flow-status + ACTIVE 账本 |
@@ -135,7 +135,8 @@
 ### 1.6.4 任务锁机制与排障
 
 - 锁文件 `~/.zcode/hooks/dev-sop-tasklock-<projHash>.json`（projHash=项目根路径哈希；**项目级键控，跨会话/多窗口同仓库同样受保护**）；claim 含 kind/tier/files/since/session/overlap。
-- 登记：编码类 Agent 委派经 gate 自动 acquire（S/M 变更单取 prompt 内联 changed-files，L 取盘上 spec code-files+ui-files；同 slug 重发幂等覆盖）。
+- 登记：编码类 Agent 委派经 gate 自动 acquire（S/M 变更单取 prompt 内联 changed-files，L 取盘上 spec code-files+ui-files；同 slug 重发幂等覆盖；**v1.14.0 起声明文件相交仅 overlap 留痕后放行**，同文件写入安全由下条排队机制保证）。
+- **同文件写入排队（v1.14.0）**：`dev-sop-fq-<文件哈希>.lock` 每文件写锁（Edit/Write/ApplyPatch 经门禁放行后获取，PostToolUse `hooks/file-queue.js` 写完释放，等待 ≤5s、>30s 陈旧自动抢占）；`dev-sop-fqstate-<projHash>.json` 注册表记录每文件「最近被观察（Read/写后）」的 mtime，写入前 mtime 不一致即拦「先 Read 最新内容再写」。Bash 写目标不走文件锁（无 PostToolUse 配对），靠必读校验兜底。
 - 释放：**惰性自动**——任务闭环（accept 标记 / review-report pass / S 级 lint 干净）后下次锁读取即剔除；运维命令 `node scripts/task-lock.mjs list | prune | release <slug> | acquire <slug> --kind spec|change --files a.js`（acquire 供用户批准交集写入后手动登记，overlap 字段留痕）。
 - 排障：锁卡死（任务中止但未闭环）→ `release <slug>`；误拦排查先看 `~/.zcode/hooks/dev-sop.log`（事件含 tasklock 前缀 reason）；任务正式中止应把变更单 status 回 draft 再 release。
 - 已知上限：并行子代理同时过钩子时锁读-改-写存在毫秒级竞态窗口（tmp+rename 原子替换缓解）。

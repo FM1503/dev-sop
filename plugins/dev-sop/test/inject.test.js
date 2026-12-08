@@ -138,6 +138,7 @@ test('REMINDER_TEXT：一行提醒文案含全部关键标记（v1.13.0 增补�
     'reviewer 独立审查',
     '多任务窗口',
     '任务文件锁',
+    '写前必读',
     'task-lock.mjs',
     '重读 spec 与任务书',
   ]) {
@@ -210,7 +211,8 @@ test('CONTEXT_TEXT：第 13 条含多任务并发分发关键标记（v1.13.0）
     '多任务并发分发',
     '任务表',
     '任务文件锁',
-    '用户仲裁',
+    '排队',
+    '写前必读',
     '【多任务窗口】',
     '禁 git commit',
     'pathspec',
@@ -262,7 +264,7 @@ test('computeTaskWindowHint：0 claim 空串；1 claim 单任务措辞；≥2 cl
     hint = computeTaskWindowHint(root);
     assert.ok(hint.startsWith('【多任务窗口】2 个在途任务：'), hint);
     assert.ok(hint.includes('a（声明 1 文件）') && hint.includes('b（声明 2 文件）'), hint);
-    for (const marker of ['禁 git commit', 'task-lock.mjs', '用户仲裁', 'pathspec']) {
+    for (const marker of ['禁 git commit', 'task-lock.mjs', '排队', '写前必读', 'pathspec']) {
       assert.ok(hint.includes(marker), '规则速览缺少：' + marker);
     }
   } finally {

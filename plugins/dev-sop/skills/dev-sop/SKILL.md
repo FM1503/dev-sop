@@ -23,7 +23,7 @@ description: Spec-driven development gate for ANY new feature or project build r
 | `<slug>.review-report.json` | docs/specs/ | M 级变更单 / spec（L）的交付路径之一（Stop 钩子校验 verdict 为 pass 或 pass-with-issues；S 级 lint 干净即结案） |
 | `<slug>-accept.md` | docs/specs/ | v1.10.0 用户验收标记结案路径（frontmatter accepted: true / slug / date / quoted 用户原话；M 与 L 适用） |
 | `docs/context/` 账本 | 项目根 | v1.11.0 跨会话上下文：新会话首轮注入账本索引（≤1.5KB）、主会话可直写卡片、任务节点落盘、Stop 软门禁拦一次；无该目录的项目行为同 v1.10.3 |
-| 任务文件锁 `~/.zcode/hooks/dev-sop-tasklock-*.json` | 用户主目录（按项目路径哈希键控） | v1.13.0 多任务并发：编码委派自动登记声明文件（冲突转用户仲裁）；≥2 在途时窗口写范围与 git 写型子命令限制（见阶段 0.8） |
+| 任务文件锁 `~/.zcode/hooks/dev-sop-tasklock-*.json` | 用户主目录（按项目路径哈希键控） | v1.13.0 多任务并发：编码委派自动登记声明文件（v1.14.0 起相交仅 overlap 留痕、不打断用户，同文件写入由文件锁排队+写前必读兜底）；≥2 在途时窗口写范围与 git 写型子命令限制（见阶段 0.8） |
 
 ## 七阶段流程
 
@@ -37,7 +37,7 @@ description: Spec-driven development gate for ANY new feature or project build r
 
 ### 阶段 0.8：多任务并发分发（v1.13.0）
 
-一条消息含多个需求，或会话中已有在途任务时来新需求：主会话先拆**任务表**（每任务一行：slug / tier / 声明文件 / 依赖），声明文件相交的任务串行或合并，独立任务**并行推进**（各自走 S/M/L 通道、阶段可错开；同一条消息可并行委派多个 researcher 调研 / prospector 勘探 / 编码 / 审查）。多任务窗口（≥2 编码任务在途，每轮注入【多任务窗口】状态行）内：编码委派过**任务文件锁**（声明文件相交时钩子转用户仲裁 ask）；只可写各自声明文件；禁 git commit/stash/reset/checkout/restore/clean；每任务审查 diff 用 `git diff -- <该任务声明文件>`；提交在窗口收窄（在途 ≤1）后按任务 pathspec 串行。主会话只做分发、批准关口（AskUserQuestion 可跨任务合批 ≤4 问）与聚合汇报；调研/勘探/拟稿落盘/编码/审查全部委派。会话结束前所有已分发任务闭环（Stop 一次列出全部未闭环项）。细则：stages-detail.md 第 1.6 节。
+一条消息含多个需求，或会话中已有在途任务时来新需求：主会话先拆**任务表**（每任务一行：slug / tier / 声明文件 / 依赖），独立任务**并行推进**（各自走 S/M/L 通道、阶段可错开；同一条消息可并行委派多个 researcher 调研 / prospector 勘探 / 编码 / 审查）。编码委派登记**任务文件锁**（v1.14.0 起声明文件可相交，仅 overlap 留痕、不打断用户）；**同文件并发写入由钩子自动排队**：文件锁串行（真正同时的写入逐个执行，写完即释放）+ 写前必读校验（文件在他方更新后，写入者必须先 Read 最新内容再动手，杜绝覆盖他人改动的静默损坏；被拦时按理由重读重试即可）。多任务窗口（≥2 编码任务在途，每轮注入【多任务窗口】状态行）内：禁 git commit/stash/reset/checkout/restore/clean；每任务审查 diff 用 `git diff -- <该任务声明文件>`；提交在窗口收窄（在途 ≤1）后按任务 pathspec 串行。主会话只做分发、批准关口（AskUserQuestion 可跨任务合批 ≤4 问）与聚合汇报；调研/勘探/拟稿落盘/编码/审查全部委派。会话结束前所有已分发任务闭环（Stop 一次列出全部未闭环项）。细则：stages-detail.md 第 1.6 节。
 
 ### 阶段 1：需求澄清访谈（调研与访谈并行）
 
@@ -91,7 +91,7 @@ description: Spec-driven development gate for ANY new feature or project build r
 - **呈现与批准**：规格与线框在请求批准前必须把全文完整呈现在回复中（可分节展示并附路径）；批准必须用 AskUserQuestion 选项完成（批准/需修改/放弃），禁止手动输入确认；线框选项必须用 preview 展示 ASCII 图。细则见第 10 节。
 - **测试纪律**：单命令≤2 分钟（显式设 ≤120000ms timeout）、整场≤10 分钟、fail-fast 不重跑已绿、迭代只跑受影响测试、禁止后台/监听模式；任务书测试计划表之外的测试禁止执行（`hooks/test-guard.js` 强制）。细则见第 7 节与 `references/testing-rules.md`。
 - **独立审查（分级）**：`review: required` 任务先过 lint 机器门禁（`<slug>.lint-report.json` violations=0），再按级别——S 级 lint 干净结案（lite-reviewed-by-lint），M 级与 L 级统一 diff 审查或 accept 标记；verdict 为 pass 或 pass-with-issues（后者经用户确认）方可交付。accept 标记不豁免机器项。细则见第 8 节。
-- **多任务窗口（v1.13.0）**：≥2 编码任务在途时禁 git commit/stash/reset/checkout/restore/clean（防破坏其他任务未提交工作区）；每任务审查 diff 与定稿提交均按该任务声明文件 pathspec；锁查询/释放 `node scripts/task-lock.mjs list / release <slug>`；拒绝/仲裁理由钩子双通道送达（stdout JSON + stderr），Stop 聚合列出全部未闭环项。细则见第 1.6 节。
+- **多任务窗口（v1.13.0/v1.14.0）**：≥2 编码任务在途时禁 git commit/stash/reset/checkout/restore/clean（防破坏其他任务未提交工作区）；每任务审查 diff 与定稿提交均按该任务声明文件 pathspec；锁查询/释放 `node scripts/task-lock.mjs list / release <slug>`；同文件并发写入自动排队（文件锁串行 + 写前必读校验，被拦按理由重读重试）；拒绝理由钩子双通道送达（stdout JSON + stderr），Stop 聚合列出全部未闭环项。细则见第 1.6 节。
 - **冲突处理**：门禁拦截与流程要求冲突（如死锁）时，如实报告冲突详情并等待指示，禁止把"跳过流程"作为推荐选项；`.dev-sop-skip` 仅在用户明确要求时创建。
 
 ## 被门禁拦截时
