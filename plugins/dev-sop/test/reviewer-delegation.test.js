@@ -111,11 +111,59 @@ test('assessReviewerPrompt：围栏代码块里的内联 diff 不计入字数与
   assert.strictEqual(unfenced.ok, false);
 });
 
-test('assessReviewerPrompt：未闭合围栏——其后的内容按代码块处理，不计入', () => {
-  const r = assessReviewerPrompt('```\n- a\n- b\n+ c');
-  assert.strictEqual(r.chars, 0);
-  assert.strictEqual(r.items, 0);
-  assert.strictEqual(r.ok, true);
+test('assessReviewerPrompt：未闭合围栏 fail-closed——其后内容回填计入正文', () => {
+  const unclosed =
+    '审查。\n```\n' + Array.from({ length: 12 }, (_, i) => '- 条目 ' + (i + 1)).join('\n');
+  const r = assessReviewerPrompt(unclosed);
+  assert.strictEqual(r.items, 12);
+  assert.strictEqual(r.ok, false);
+});
+
+// 内联 diff 自身含三反引号（+```json / +``` / 前导空格 ```）：围栏不提前闭合，整段仍不计入
+const TRICKY_FENCED_DIFF =
+  '\n```diff\n' +
+  '+```json\n' +
+  '+{ "verdict": "pass" }\n' +
+  '+```\n' +
+  ' ```\n' +
+  '+ const s = "\\n```diff\\n";\n' +
+  Array.from({ length: 12 }, (_, i) => '- removed line ' + i).join('\n') + '\n' +
+  '```\n';
+
+// 两空格缩进的合法 Markdown 围栏（开/闭同缩进）：整段同样不计入
+const INDENTED_FENCED_DIFF =
+  '\n  ```diff\n' +
+  '  +```json\n' +
+  '  +{ "a": 1 }\n' +
+  '  +```\n' +
+  Array.from({ length: 12 }, (_, i) => '  - removed line ' + i).join('\n') + '\n' +
+  '  ```\n';
+
+test('assessReviewerPrompt：围栏内联 diff 自身含三反引号 → 不提前闭合，仍不计入字数与条目', () => {
+  const base = assessReviewerPrompt(SLIM_PROMPT);
+  const r = assessReviewerPrompt(SLIM_PROMPT + TRICKY_FENCED_DIFF);
+  assert.deepStrictEqual(r, base);
+});
+
+test('assessReviewerPrompt：四反引号围栏内出现三反引号行 → 不闭合，直到匹配长度的闭合行', () => {
+  const quad = '\n````diff\n+```json\n```\n- fake close\n````\n';
+  const r = assessReviewerPrompt(SLIM_PROMPT + quad);
+  assert.deepStrictEqual(r, assessReviewerPrompt(SLIM_PROMPT));
+});
+
+test('assessReviewerPrompt：1-3 空格缩进围栏同样识别（闭合行须同缩进）', () => {
+  const r = assessReviewerPrompt(SLIM_PROMPT + INDENTED_FENCED_DIFF);
+  assert.deepStrictEqual(r, assessReviewerPrompt(SLIM_PROMPT));
+});
+
+test('assessReviewerPrompt：缩进围栏的闭合行缩进不匹配 → 不闭合（fail-closed 计入正文）', () => {
+  const mismatched =
+    '\n  ```diff\n' +
+    Array.from({ length: 12 }, (_, i) => '- item ' + i).join('\n') + '\n' +
+    '```\n';
+  const r = assessReviewerPrompt(SLIM_PROMPT + mismatched);
+  assert.strictEqual(r.items, 17);
+  assert.strictEqual(r.ok, false);
 });
 
 test('assessReviewerPrompt：空串 / null / undefined → ok（不误拦）', () => {
@@ -141,6 +189,18 @@ test('main() e2e：reviewer + 五项精简模板 → exit 0 放行且无 deny �
 
 test('main() e2e：reviewer + 围栏内联 diff（diff 本身不计）→ exit 0 放行', () => {
   const r = runGate('reviewer', SLIM_PROMPT + FENCED_DIFF);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout.trim(), '');
+});
+
+test('main() e2e：reviewer + 自身含三反引号的内联 diff → exit 0 放行', () => {
+  const r = runGate('dev-sop:reviewer', SLIM_PROMPT + TRICKY_FENCED_DIFF);
+  assert.strictEqual(r.status, 0);
+  assert.strictEqual(r.stdout.trim(), '');
+});
+
+test('main() e2e：reviewer + 缩进围栏内联 diff → exit 0 放行', () => {
+  const r = runGate('dev-sop:reviewer', SLIM_PROMPT + INDENTED_FENCED_DIFF);
   assert.strictEqual(r.status, 0);
   assert.strictEqual(r.stdout.trim(), '');
 });

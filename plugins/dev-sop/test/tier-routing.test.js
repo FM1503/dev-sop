@@ -100,16 +100,17 @@ test('findApprovedChangeNote：引号取值 status: "approved" 同样识别', ()
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('findApprovedChangeNote：status 在 10 行窗口之外 → 不识别（10 行容错）', () => {
+test('findApprovedChangeNote：status 超过 10 行仍可识别（v1.16.0 读到闭合 ---）', () => {
   const root = tempProject();
   const filler = Array.from({ length: 8 }, (_, i) => 'pad' + i + ': x');
-  writeChangeNote(root, 'deep.md', [
+  const note = writeChangeNote(root, 'deep.md', [
     'slug: deep',
+    'tier: S',
+    'changed-files: src/a.js',
     ...filler,
-    '---', // 第 10 行结束 frontmatter，status 落在窗口外
     'status: approved',
   ]);
-  assert.strictEqual(findApprovedChangeNote(root), null);
+  assert.strictEqual(findApprovedChangeNote(root), note);
   fs.rmSync(root, { recursive: true, force: true });
 });
 

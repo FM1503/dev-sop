@@ -611,7 +611,7 @@ test('v1.9.0 UI 门禁 e2e：写 src/a.xaml 且 spec 含独立行 wireframe: app
     fs.mkdirSync(specDir, { recursive: true });
     fs.writeFileSync(
       path.join(specDir, 'mixed.md'),
-      '---\nslug: mixed\nstatus: approved\nwireframe: approved\n---\n# 规格\n',
+      '---\nslug: mixed\nstatus: approved\nwireframe: approved\nui-files: src/a.xaml\n---\n# 规格\n',
       'utf8'
     );
     const r = runGateWrite(root, path.join(root, 'src', 'a.xaml'));
@@ -631,7 +631,7 @@ test('v1.9.0 修复轮 UI 判据精确：approved spec（无 wireframe）下写 
     fs.mkdirSync(specDir, { recursive: true });
     fs.writeFileSync(
       path.join(specDir, 'm.md'),
-      '---\nslug: m\nstatus: approved\n---\n# 规格\n',
+      '---\nslug: m\nstatus: approved\ncode-files: src/a.xam\n---\n# 规格\n',
       'utf8'
     );
     const ok = runGateWrite(root, path.join(root, 'src', 'a.xam'));

@@ -71,7 +71,7 @@ description: Spec-driven development gate for ANY new feature or project build r
 
 实现完成第一步**先跑机器门禁**：主会话执行 `node scripts/review-lint.mjs <变更单或 spec> --out docs/specs/<slug>.lint-report.json`（变更单任务输出到 `docs/changes/<slug>.lint-report.json`），机器项必须清零（violations=0）。规则按目标分域（v1.10.2）：**变更单**（frontmatter 有 changed-files）跑 fileset/linecap/placeholder/verify + exec-missing/test-cmd-empty/lint-stale；**spec**（只有 code-files/ui-files）只跑 exec-missing/test-cmd-empty/lint-stale。`--out` 为**整体覆盖写**（`{producedBy,slug,generatedAt,violations,warnings}`，每次只反映本次运行；v1.10.3 起含来源戳 `producedBy:"review-lint"`，accept-check 校验，缺失/错误判为"格式过期或不可信"需重跑；旧聚合结构报告同样被判定为需重跑；`lint-stale` 为 warning——报告 `generatedAt` 早于代码改动时提示重跑，重跑一次即清零）。**lint 为硬前置，任何级别、任何签字都不能豁免**——未清零先修机器项，不进 AI 审。Stop 钩子的 block 文案与真实状态一致（v1.10.3）：lint 未清零先报 lint 违规数与重跑命令，lint 已干净则只列 review-report / accept 标记路径。清零后按级别路由：
 
-- **S 级变更单**：lint 干净即结案（reason=lite-reviewed-by-lint，免 AI 审、免 review-report）；主会话可显式要求快审，仅作信息补充。
+- **S 级变更单**：lint 干净即结案（reason=lite-reviewed-by-lint，免 AI 审、免 review-report）；主会话可显式要求 reviewer 审查，仅作信息补充。
 - **M 级变更单**：委派 reviewer **diff 审查**；或用户在 AskUserQuestion 中确认验收后写 accept 标记结案。reviewer verdict ∈ {pass, pass-with-issues} 即放行（reason=fast-review），pass-with-issues 仍须向用户呈报后定稿。**M 级另须 `docs/changes/<slug>.test-report.json`**（records≥1 全 pass、summary.failed=0；S 级免，accept 标记不豁免）。
 - **L 级 spec（新功能/新项目/UI/跨模块/安全相关）**：同一 diff 审查模式（与量化验收闭环同消息并发）；或用户验收后写 accept 标记结案（reason=user-accepted，即上文 full-review / user-accepted 两条路径）。
 - **diff 审查与精简委派（v1.12.0，M/L 相同，取代快审/全审两套模式）**：reviewer 只审本次 diff，不跑测试、不起服务、不开浏览器，工具调用预算 ≤12，只报写得出触发条件与错误后果的 P0/P1（风格类不报，P2 ≤3 条）。委派 prompt 只给五项——取 diff 的命令或内联 diff、改动文件清单（新增/修改）、变更单或任务书路径、报告输出路径、至多 3 条一行关注点；正文 ≤1500 字、条目 ≤10（内联 diff 的代码块不计），超限由 gate 拒绝。不得写核对清单、指定命令或要求逐项给实证。
@@ -92,6 +92,7 @@ description: Spec-driven development gate for ANY new feature or project build r
 - **测试纪律**：单命令≤2 分钟（显式设 ≤120000ms timeout）、整场≤10 分钟、fail-fast 不重跑已绿、迭代只跑受影响测试、禁止后台/监听模式；任务书测试计划表之外的测试禁止执行（`hooks/test-guard.js` 强制）。细则见第 7 节与 `references/testing-rules.md`。
 - **独立审查（分级）**：`review: required` 任务先过 lint 机器门禁（`<slug>.lint-report.json` violations=0），再按级别——S 级 lint 干净结案（lite-reviewed-by-lint），M 级与 L 级统一 diff 审查或 accept 标记；verdict 为 pass 或 pass-with-issues（后者经用户确认）方可交付。accept 标记不豁免机器项。细则见第 8 节。
 - **多任务窗口（v1.13.0/v1.14.0）**：≥2 编码任务在途时禁 git commit/stash/reset/checkout/restore/clean（防破坏其他任务未提交工作区）；每任务审查 diff 与定稿提交均按该任务声明文件 pathspec；锁查询/释放 `node scripts/task-lock.mjs list / release <slug>`；同文件并发写入自动排队（文件锁串行 + 写前必读校验，被拦按理由重读重试）；拒绝理由钩子双通道送达（stdout JSON + stderr），Stop 聚合列出全部未闭环项。细则见第 1.6 节。
+- **委派红线（v1.15.0）**：分析/决策不得外包——主会话亲自完成分析、排查、定位、方案设计、技术选型与裁决；只读勘探/联网调研/独立审查分别委派 `dev-sop:prospector`/`dev-sop:researcher`/`dev-sop:reviewer`；禁止把分析/排查/设计方案/自行判断/开放式修复交给禁用思考的 code-worker；code-worker 只接收执行书/变更单（精确 old→new 或补丁脚本）或纯文档逐字转录，代码文件委派不得使用 `exec-plan: exempt`（gate 硬拒），UI 量化验收自动闭环（ui-report.json + 量化脚本 + 直至 error=0）白名单除外；委派被拒按理由修正，不得换说法绕过；worker 只对任务要求的内容负责，完成后仅做任务范围内的初步检查并汇报；主会话不得把复杂或需要决策判断的内容和行为交给 code-worker。
 - **冲突处理**：门禁拦截与流程要求冲突（如死锁）时，如实报告冲突详情并等待指示，禁止把"跳过流程"作为推荐选项；`.dev-sop-skip` 仅在用户明确要求时创建。
 
 ## 被门禁拦截时

@@ -302,7 +302,7 @@ spec 获批后，不要直接向 code-worker 委派编码。**必须先产出任
 - new 文本为完整替换内容（非"意图描述"）；新文件给全文。
 - 每步验证命令含**显式 timeout**，预期输出精确到可逐字符比对。
 
-code-worker 侧行为（见 `agents/code-worker.md` 执行书模式）：逐条按序应用 + 每步验证比对；禁止读取清单外文件、禁止自行搜索/近似定位/重试不匹配项、禁止任何方案决策；old 不匹配 / 锚点缺失 / 预期输出不符 → 立即停报（前提不符），不尝试修复；执行书错误导致停报属预期，由主会话修书重发。非编码任务（纯文档/调研）或用户明确豁免时，委派 prompt 标 `exec-plan: exempt`；豁免标记滥用由 reviewer 执行书符合度维度兜底（第 8 节）。
+code-worker 侧行为（见 `agents/code-worker.md` 执行书模式）：逐条按序应用 + 每步验证比对；禁止读取清单外文件、禁止自行搜索/近似定位/重试不匹配项、禁止任何方案决策；old 不匹配 / 锚点缺失 / 预期输出不符 → 立即停报（前提不符），不尝试修复；执行书错误导致停报属预期，由主会话修书重发。非编码的纯文档逐字转录可标 `exec-plan: exempt`（代码文件委派一律不得使用 exempt）；豁免滥用由 reviewer 执行书符合度维度兜底（第 8 节）。
 
 ### 大改动批量化（v1.7.1）
 
@@ -361,8 +361,8 @@ node scripts/review-lint.mjs docs/specs/<slug>.md --out docs/specs/<slug>.lint-r
 
 | 级别 | lint 干净后 | 结案条件 | 日志 reason |
 | --- | --- | --- | --- |
-| **S 级变更单** | 免 AI 审（主会话可显式要求快审，仅信息补充） | lint 干净即结案 | `lite-reviewed-by-lint` |
-| **M 级变更单** | reviewer **快审模式**（diff-only）或用户验收标记 | `docs/changes/<slug>.test-report.json` 合规（records≥1 全 pass、failed=0，accept 不豁免）**且**（review-report verdict ∈ {pass, pass-with-issues} **或** 有效 accept 标记） | `fast-review` / `user-accepted` |
+| **S 级变更单** | 免 AI 审（主会话可显式要求 reviewer 审查，仅信息补充） | lint 干净即结案 | `lite-reviewed-by-lint` |
+| **M 级变更单** | reviewer **diff 审查**或用户验收标记 | `docs/changes/<slug>.test-report.json` 合规（records≥1 全 pass、failed=0，accept 不豁免）**且**（review-report verdict ∈ {pass, pass-with-issues} **或** 有效 accept 标记） | `fast-review` / `user-accepted` |
 | **L 级 spec**（review: required） | reviewer **diff 审查**或用户验收标记 | 同上 | `full-review` / `user-accepted` |
 
 - **统一 diff 审查模式（v1.12.0；M 与 L 相同，取代 v1.10.0 的快审/全审两套模式）**：reviewer 只审本次 diff（新增文件即 diff 的一部分；diff 之外的代码仅在判断改动行确需时定向读取，≤4 次），不跑测试、不起服务、不开浏览器，工具调用预算 **≤12** 次；只报写得出触发条件与错误后果的 P0/P1，风格类不报，P2 ≤3 条；核实不了的疑点进 `summary.unverified`，不计入 verdict；diff 超过约 800 行时按风险取舍并在 `summary.coverage` 写明未细看部分。定义见 `agents/reviewer.md`（`thoughtLevel: high`，工具仅 Read/Write/Bash）。
@@ -441,6 +441,8 @@ verdict 判定规则（reviewer 与 Stop 钩子同规则）：任何 P0 → `fai
 - **主会话是决策层**：只做需求分析、任务拆解、指令下达与结果验收。
 - **一切文件编辑**（含代码、文档、配置、脚本、数据文件）都通过 `Agent` 工具委派给 code-worker 执行代理，主会话不直接编辑文件。
 - **给 code-worker 的指令必须具体**：写明目标文件、期望行为、验收标准，不让其自行做技术决策。
+- **分析/决策不得外包（v1.15.0）**：需求分析、bug 定位、方案设计、技术选型与裁决由主会话亲自完成；禁止把分析原因/设计方案/自行判断/开放式修复交给 code-worker（禁用思考、只能机械执行）；只读勘探委派 dev-sop:prospector、联网调研 dev-sop:researcher、独立审查 dev-sop:reviewer；worker 只对任务要求的内容负责，完成后仅做任务范围内的初步检查并汇报，不扩散范围、不额外重构或深度自审；主会话不得把复杂或需要决策判断的内容和行为交给 code-worker。
+- **委派任务性质门禁（v1.15.0）**：gate 对非 reviewer/prospector/researcher/visual-judge 的委派——命中分析/设计/决策/开放式措辞 → 直接 deny；代码文件委派 + `exec-plan: exempt` → 直接 deny（必须引用执行书/变更单）；exempt 仅限纯文档逐字转录且无分析措辞；UI 量化验收闭环（ui-report.json + 量化脚本 + 采集/error=0）白名单放行；code-worker 定义顶部同步任务类型自检（不符零工具调用停报）。
 - **正确处理阻塞汇报**：code-worker 因困难或错误中止回报时，主会话必须先亲自分析原因（查看日志、代码、复现命令输出），再下达明确的下一步指令；不得只回复"继续重试"。
 
 **执行代理说明**：

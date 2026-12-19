@@ -188,7 +188,11 @@ async function main() {
   // v1.9.0 混合栈规格 2.B：dotnet test 预算放宽至 DOTNET_TIMEOUT_MS，其余维持 120000ms
   const isDotnetTest = DOTNET_TEST_RE.test(command);
   const budgetMs = isDotnetTest ? DOTNET_TIMEOUT_MS : 120000;
-  if (timeout !== null && timeout > budgetMs) {
+  if (timeout === null) {
+    appendLog('PreToolUse-Bash', toolName, target, 'deny', 'test command missing explicit timeout');
+    return deny(DENY_REASON + ' 当前未传 timeout：请显式设置 timeout≤' + budgetMs + 'ms。');
+  }
+  if (timeout > budgetMs) {
     appendLog('PreToolUse-Bash', toolName, target, 'deny', 'test command timeout ' + timeout + 'ms > ' + budgetMs + 'ms');
     return deny(isDotnetTest ? DENY_REASON_DOTNET : DENY_REASON);
   }

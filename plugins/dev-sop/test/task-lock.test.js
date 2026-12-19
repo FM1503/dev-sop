@@ -244,7 +244,7 @@ test('gateFileWrite：无锁与 ≤1 claim 行为同 v1.12.0（放行）；≥2 
   const root = tmpDir();
   const dir = tmpDir();
   // approved S 变更单解锁（沿用 v1.12.0 放行链）
-  w(root, 'docs/changes/unlock.md', '---\nslug: unlock\nstatus: approved\ntier: S\nchanged-files: src/u.js\n---\n# u\n');
+  w(root, 'docs/changes/unlock.md', '---\nslug: unlock\nstatus: approved\ntier: S\nchanged-files: src/u.js, src/free.js, src/a.js, src/b.js\n---\n# u\n');
   w(root, 'src/u.js', 'x\n');
   const prev = process.env.DEV_SOP_LOCK_DIR;
   const prevProj = process.env.ZCODE_PROJECT_DIR;

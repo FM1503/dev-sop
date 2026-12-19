@@ -176,7 +176,7 @@ function mkProject(withSpec) {
     fs.mkdirSync(path.join(dir, 'docs', 'specs'), { recursive: true });
     fs.writeFileSync(
       path.join(dir, 'docs', 'specs', 'patch-direct.md'),
-      '---\nstatus: approved\nslug: patch-direct\ndate: 2026-11-20\n---\n\n# spec\n',
+      '---\nstatus: approved\nslug: patch-direct\ndate: 2026-11-20\ncode-files: src/a.py, src/a.js\n---\n\n# spec\n',
       'utf8'
     );
   }

@@ -132,24 +132,24 @@ function readFrontmatter(filePath) {
     return null;
   }
   const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
-  const head = lines.slice(0, 10);
+  const limit = Math.min(lines.length, 200);
   let start = -1;
-  for (let i = 0; i < head.length; i++) {
-    if (/^---\s*$/.test(head[i])) {
+  for (let i = 0; i < limit; i++) {
+    if (/^---\s*$/.test(lines[i])) {
       start = i;
       break;
     }
   }
   if (start === -1) return null;
   let end = -1;
-  for (let i = start + 1; i < head.length; i++) {
-    if (/^---\s*$/.test(head[i])) {
+  for (let i = start + 1; i < limit; i++) {
+    if (/^---\s*$/.test(lines[i])) {
       end = i;
       break;
     }
   }
   if (end === -1) return null;
-  return head.slice(start + 1, end).join('\n');
+  return lines.slice(start + 1, end).join('\n');
 }
 
 function frontmatterField(fm, key) {
@@ -976,6 +976,37 @@ async function main() {
     if (verdict.chain) {
       reviewChainLog = reviewChainLog === 'multi' ? verdict.chain + '@' + note.slug : reviewChainLog + ',' + verdict.chain + '@' + note.slug;
     }
+  }
+
+  // ---- v1.16.0 未声明改动检查：gate 记录的会话写入必须被 approved 规格/变更单声明 ----
+  try {
+    if (stdinSessionId) {
+      const gate = require('./gate.js');
+      const writeLog = gate.writesFileFor(stdinSessionId);
+      if (existsSyncSafe(writeLog)) {
+        let written = [];
+        try {
+          const rawWrites = JSON.parse(fs.readFileSync(writeLog, 'utf8'));
+          if (Array.isArray(rawWrites)) written = rawWrites;
+        } catch (e) {
+          written = [];
+        }
+        const undeclared = written.filter((f) => {
+          if (typeof f !== 'string' || !existsSyncSafe(f)) return false;
+          if (gate.isWhitelisted(f, projectRoot, path.relative(projectRoot, f))) return false;
+          return !gate.isFileDeclaredInApprovedDocs(projectRoot, f);
+        });
+        if (undeclared.length > 0) {
+          failures.push(
+            '本会话写入了未声明文件（未列入任何 approved spec 的 code-files/ui-files 或 approved 变更单 changed-files）：\n' +
+            undeclared.map((f) => '- ' + path.relative(projectRoot, f)).join('\n') +
+            '\n出路：把文件补入对应 spec/变更单声明后重跑，或说明并撤回该改动。'
+          );
+        }
+      }
+    }
+  } catch (e) {
+    // fail-open：写入清单检查异常不阻断
   }
 
   // ---- v1.13.0 聚合 flush：一次列出全部未闭环项（多任务 Stop 教学式聚合，规格 2.1.4）----

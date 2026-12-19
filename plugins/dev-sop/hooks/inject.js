@@ -13,9 +13,10 @@ const os = require('os');
 const path = require('path');
 
 const DEV_INTENT_RE =
-  /(开发|编写|写一个|做一个|做一个|实现|新增|帮我.{0,8}(做|写|开发|实现|建)|build|create|implement|develop|write me)/i;
+  /(开发|编写|写一个|做一个|实现|新增|修复|修补|改动|改成|调整|优化|重构|排查|调试|设计|加一个|去掉|删除|改一下|帮我.{0,8}(做|写|开发|实现|建)|build|create|implement|develop|write me|fix|refactor|debug|optimi[sz]e)/i;
 
 const CONTEXT_TEXT =
+  '【委派红线 · v1.15.0】分析/决策不得外包 code-worker：主会话亲自完成分析、排查、定位、方案设计、技术选型与裁决；只读勘探可委派 dev-sop:prospector（首行 PROSPECTOR-READONLY），联网调研可委派 dev-sop:researcher（首行 RESEARCHER-READONLY），独立审查委派 dev-sop:reviewer；禁止把分析/排查/设计方案/自行判断/开放性修复（如"若仍异常就调整""自行看看怎么改"）交给 code-worker——它禁用思考、只做机械执行；code-worker 只接收文本级执行书/变更单（精确 old→new 或补丁脚本）或纯文档逐字转录，代码文件委派不得使用 exec-plan: exempt（gate 硬拒并记日志），UI 量化验收自动闭环（ui-report.json + 量化脚本 + 直至 error=0）白名单除外；委派被拒按理由修正，不得换说法绕过。worker 只对任务要求的内容负责，完成后只做任务范围内的初步检查并向主会话汇报，不扩散范围、不额外重构或深度自审；主会话不得把复杂或需要决策判断的内容和行为交给 worker。' +
   '检测到开发需求。在编写任何代码前，必须严格遵守 dev-sop 流程：' +
   '1) 用 AskUserQuestion 分至少 2 批（每批≤4问）澄清需求，必须覆盖：核心功能清单、界面外观与交互预期、非功能要求（性能/平台）、边界情况与验收标准——外观和功能未被用户明确描述前禁止臆测；' +
   '2) 用 WebSearch/WebFetch 联网调研成熟案例与最佳实践，关键结论附来源链接；' +
@@ -49,7 +50,7 @@ const LEDGER_BLOCK_HEAD = '【上下文账本】docs/context/ 可用（按需 Re
 const LEDGER_BLOCK_TRUNC = '…（截断，全文见 docs/context/INDEX.md）';
 const LEDGER_INDEX_MAX_LINES = 60;
 const REMINDER_TEXT =
-  'dev-sop：十三条流程纪律已于本会话注入，继续严格遵守（关键标记：status/wireframe: approved、docs/changes 变更单与 tier S/M、' +
+'dev-sop：十三条流程纪律已于本会话注入，继续严格遵守（委派红线：分析/决策不外包 code-worker、代码类禁用 exec-plan: exempt、worker 仅任务范围+初步检查；关键标记：status/wireframe: approved、docs/changes 变更单与 tier S/M、' +
   '执行书 docs/tasks/<slug>-exec.md 与 exec-plan: exempt、ui/test/review-report.json、lint-report + accept 标记、单命令≤2min、reviewer 独立审查（M 快审/S 免审）、账本 docs/context/（改过代码先落 ACTIVE）、多任务窗口（任务文件锁/同文件写入排队+写前必读/禁 git 写型子命令/pathspec diff/task-lock.mjs））；细节遗忘时重读 spec 与任务书。';
 
 // ---- 纯函数（导出供单测；不触碰 stdin/stdout/文件系统副作用） ----

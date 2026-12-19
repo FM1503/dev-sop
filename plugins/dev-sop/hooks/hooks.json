@@ -62,7 +62,7 @@
     ],
     "UserPromptSubmit": [
       {
-        "matcher": "(开发|编写|写一个|做一个|实现|新增|build|create|implement|develop)",
+        "matcher": "(开发|编写|写一个|做一个|实现|新增|修复|修补|改动|调整|优化|重构|排查|调试|设计|build|create|implement|develop|fix|refactor|debug)",
         "hooks": [
           {
             "type": "process",

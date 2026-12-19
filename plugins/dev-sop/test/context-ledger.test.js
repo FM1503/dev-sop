@@ -164,7 +164,7 @@ test('T7 e2e 账本首轮注入 + 新会话接管 + 次轮静默', () => {
 test('T8 e2e 代码写入 touch → Stop block 一次 → 再 Stop 放行', () => {
   const root = tmpdir('cl-');
   const home = tmpdir('clh-');
-  w(path.join(root, 'docs', 'specs', 't.md'), '---\nslug: t\nstatus: approved\ncode-files: none\n---\n# t\n');
+  w(path.join(root, 'docs', 'specs', 't.md'), '---\nslug: t\nstatus: approved\ncode-files: scripts/probe.js\n---\n# t\n');
   w(path.join(root, 'docs', 'context', 'INDEX.md'), INDEX_SAMPLE);
   w(path.join(root, 'docs', 'context', 'ACTIVE.md'), '# 进行中\n');
   const env = { ...process.env, ZCODE_PROJECT_DIR: root, HOME: home, USERPROFILE: home };

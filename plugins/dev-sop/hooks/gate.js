@@ -156,15 +156,15 @@ function isWhitelisted(absFile, projectRoot, originalPath) {
     }
   }
 
-  // any path segment containing test / tests / __tests__
+  // v1.16.0：仅精确测试目录段（test/tests/__tests__），避免 latest/contest 等子串误放
   for (const seg of segments.slice(0, -1)) {
     const lower = seg.toLowerCase();
-    if (lower === '__tests__') return true;
-    if (lower.includes('test')) return true;
+    if (lower === '__tests__' || lower === 'test' || lower === 'tests') return true;
   }
 
   if (/\.(test|spec)\.[^./\\]+$/i.test(base)) return true;
-  if (base === 'package.json' || base === '.gitignore' || base === 'README.md') return true;
+  const relForRoot = String(projectRoot ? path.relative(projectRoot, absFile) : normalized).split(String.fromCharCode(92)).join('/');
+  if (base === 'package.json' || base === '.gitignore' || base === 'README.md') return !relForRoot.includes('/');
 
   return false;
 }
@@ -196,24 +196,24 @@ function scanFrontmatterDir(dirPath, markerReOrPredicate) {
       continue;
     }
     const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
-    const head = lines.slice(0, 10);
+    const limit = Math.min(lines.length, 200);
     let start = -1;
-    for (let i = 0; i < head.length; i++) {
-      if (/^---\s*$/.test(head[i])) {
+    for (let i = 0; i < limit; i++) {
+      if (/^---\s*$/.test(lines[i])) {
         start = i;
         break;
       }
     }
     if (start === -1) continue;
     let end = -1;
-    for (let i = start + 1; i < head.length; i++) {
-      if (/^---\s*$/.test(head[i])) {
+    for (let i = start + 1; i < limit; i++) {
+      if (/^---\s*$/.test(lines[i])) {
         end = i;
         break;
       }
     }
     if (end === -1) continue;
-    const frontmatter = head.slice(start + 1, end).join('\n');
+    const frontmatter = lines.slice(start + 1, end).join('\n');
     if (matchFrontmatter(frontmatter)) return path.join(dirPath, entry.name);
   }
   return null;
@@ -258,7 +258,185 @@ function findApprovedChangeNote(projectRoot) {
   });
 }
 
-const UI_FILE_EXT_RE = /\.(html?|css|scss|vue|jsx|tsx|xaml)$/i;
+// ---- v1.16.0 写入门禁加固：声明文件严格匹配 / 会话写入记录 / 引用校验 ----
+const SCOPE_DENY_REASON =
+  '目标文件未列入任何已批准规格的 code-files/ui-files 或已批准变更单的 changed-files（写入门禁按声明文件严格匹配）。' +
+  '出路：①把目标文件路径补入对应 spec frontmatter code-files/ui-files 或变更单 changed-files 后重试；' +
+  '②UI 文件还需对应 spec 含 wireframe: approved；③用户明确要求跳过流程时创建项目根 .dev-sop-skip。';
+const UI_SCOPE_DENY_REASON =
+  'UI 文件写入要求目标文件出现在某份 wireframe: approved 规格文档的 ui-files 声明中（status: approved 且 wireframe: approved）。' +
+  '请先在对应 spec 声明该 ui-file 并获批准，或创建 .dev-sop-skip。';
+const REF_INVALID_DENY_REASON =
+  '委派引用的变更单/执行书无效：变更单须存在且 frontmatter status: approved、tier: S/M、changed-files 非空' +
+  '（或 prompt 内联完整变更单含 tier/changed-files 行），执行书须存在或 prompt 内联补丁脚本/变更表；' +
+  '-accept.md 不能当作执行书/变更单引用。';
+const SUBAGENT_DENY_REASON =
+  '插件只允许内置专用子代理：code-worker / dev-sop:code-worker / reviewer / dev-sop:reviewer / ' +
+  'prospector / dev-sop:prospector / researcher / dev-sop:researcher / visual-judge；其他类型一律拒绝（分析/决策由主会话完成）。';
+const WRITES_PREFIX = 'dev-sop-writes-';
+const BS_CHAR = String.fromCharCode(92);
+const BS_RE = new RegExp(BS_CHAR + BS_CHAR, 'g');
+
+function extractFrontmatterText(content) {
+  const lines = String(content || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const limit = Math.min(lines.length, 200);
+  let start = -1;
+  for (let i = 0; i < limit; i++) {
+    if (/^---\s*$/.test(lines[i])) { start = i; break; }
+  }
+  if (start === -1) return null;
+  for (let i = start + 1; i < limit; i++) {
+    if (/^---\s*$/.test(lines[i])) return lines.slice(start + 1, i).join('\n');
+  }
+  return null;
+}
+
+function normalizeDeclaredPath(p) {
+  return String(p == null ? '' : p).replace(BS_RE, '/').replace(/^\.\//, '').trim().toLowerCase();
+}
+
+function listContainsDeclaredFile(list, absFile, projectRoot) {
+  const rel = normalizeDeclaredPath(path.relative(path.resolve(projectRoot), path.resolve(absFile)));
+  return (list || []).some((entry) => {
+    const pat = normalizeDeclaredPath(entry);
+    if (!pat) return false;
+    return pat === rel || (pat.endsWith('/') && rel.startsWith(pat));
+  });
+}
+
+function findApprovedSpecForFile(projectRoot, absFile, uiOnly) {
+  const specsDir = path.join(projectRoot, 'docs', 'specs');
+  if (!existsSyncSafe(specsDir)) return null;
+  let entries;
+  try { entries = fs.readdirSync(specsDir, { withFileTypes: true }); } catch (e) { return null; }
+  for (const entry of entries) {
+    if (!entry.isFile() || path.extname(entry.name).toLowerCase() !== '.md') continue;
+    const full = path.join(specsDir, entry.name);
+    let content;
+    try { content = fs.readFileSync(full, 'utf8'); } catch (e) { continue; }
+    const fm = extractFrontmatterText(content);
+    if (!fm) continue;
+    if (!/^status\s*:\s*["']?approved["']?\s*$/mi.test(fm)) continue;
+    if (uiOnly && !/^wireframe\s*:\s*["']?approved["']?\s*$/mi.test(fm)) continue;
+    const raw = fm.match(uiOnly ? /^ui-files\s*:\s*(.+)$/mi : /^code-files\s*:\s*(.+)$/mi);
+    const files = splitFileListValue(raw ? raw[1] : '');
+    if (files.length > 0 && listContainsDeclaredFile(files, absFile, projectRoot)) return full;
+  }
+  return null;
+}
+
+function findApprovedChangeNoteForFile(projectRoot, absFile) {
+  const changesDir = path.join(projectRoot, 'docs', 'changes');
+  if (!existsSyncSafe(changesDir)) return null;
+  let entries;
+  try { entries = fs.readdirSync(changesDir, { withFileTypes: true }); } catch (e) { return null; }
+  for (const entry of entries) {
+    if (!entry.isFile() || path.extname(entry.name).toLowerCase() !== '.md') continue;
+    if (/-accept\.md$/i.test(entry.name)) continue;
+    const full = path.join(changesDir, entry.name);
+    let content;
+    try { content = fs.readFileSync(full, 'utf8'); } catch (e) { continue; }
+    const fm = extractFrontmatterText(content);
+    if (!fm) continue;
+    if (!/^status\s*:\s*["']?approved["']?\s*$/mi.test(fm)) continue;
+    if (!/^tier\s*:\s*["']?[sm]["']?\s*$/mi.test(fm)) continue;
+    const filesRaw = fm.match(/^changed-files\s*:\s*(.+)$/mi);
+    const files = splitFileListValue(filesRaw ? filesRaw[1] : '');
+    if (files.length > 0 && listContainsDeclaredFile(files, absFile, projectRoot)) return full;
+  }
+  return null;
+}
+
+function isFileDeclaredInApprovedDocs(projectRoot, absFile) {
+  return Boolean(
+    findApprovedSpecForFile(projectRoot, absFile, false) ||
+    findApprovedSpecForFile(projectRoot, absFile, true) ||
+    findApprovedChangeNoteForFile(projectRoot, absFile)
+  );
+}
+
+function writesFileFor(sessionId) {
+  const safe = String(sessionId || '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 128) || 'unknown';
+  return path.join(os.homedir(), '.zcode', 'hooks', WRITES_PREFIX + safe + '.json');
+}
+
+function recordSessionWrite(absFile) {
+  if (!CURRENT_SESSION_ID) return;
+  try {
+    const dir = path.join(os.homedir(), '.zcode', 'hooks');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = writesFileFor(CURRENT_SESSION_ID);
+    let list = [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(raw)) list = raw.slice();
+    } catch (e) {
+      // first write
+    }
+    const norm = path.resolve(absFile);
+    if (list.indexOf(norm) === -1) list.push(norm);
+    if (list.length > 200) list = list.slice(list.length - 200);
+    fs.writeFileSync(file, JSON.stringify(list), 'utf8');
+  } catch (e) {
+    // 写入记录失败不影响放行
+  }
+}
+
+function promptChangeNoteRefs(prompt) {
+  const re = new RegExp(
+    'docs[/' + BS_CHAR + BS_CHAR + ']changes[/' + BS_CHAR + BS_CHAR + '][^' + BS_CHAR + 's]+?' + BS_CHAR + '.md(?!' + BS_CHAR + 'w)',
+    'gi'
+  );
+  const out = [];
+  let m;
+  while ((m = re.exec(String(prompt || ''))) !== null) {
+    if (!/-accept\.md$/i.test(m[0])) out.push(m[0]);
+    if (m.index === re.lastIndex) re.lastIndex++;
+  }
+  return out;
+}
+
+function validateExecPlanReferences(promptText, projectRoot) {
+  const text = String(promptText || '');
+  const hasDocsDir =
+    existsSyncSafe(path.join(projectRoot, 'docs', 'changes')) ||
+    existsSyncSafe(path.join(projectRoot, 'docs', 'specs'));
+  if (!hasDocsDir) return true;
+  const changeRefs = promptChangeNoteRefs(text);
+  if (changeRefs.length > 0) {
+    const inlineTier = /(?:^|\n)\s*tier\s*:\s*["']?[sm]["']?\s*$/im.test(text);
+    const inlineFiles = /(?:^|\n)\s*changed-files\s*:\s*\S.+$/im.test(text);
+    const inlineChange = inlineTier && inlineFiles;
+    let anyValid = false;
+    for (const ref of changeRefs) {
+      const idx = ref.toLowerCase().indexOf('docs/');
+      const rel = idx >= 0 ? ref.slice(idx) : ref;
+      const abs = path.resolve(projectRoot, rel);
+      if (existsSyncSafe(abs)) {
+        try {
+          const fm = extractFrontmatterText(fs.readFileSync(abs, 'utf8'));
+          if (
+            fm &&
+            /^status\s*:\s*["']?approved["']?\s*$/mi.test(fm) &&
+            /^tier\s*:\s*["']?[sm]["']?\s*$/mi.test(fm) &&
+            /^changed-files\s*:\s*\S+/mi.test(fm)
+          ) anyValid = true;
+        } catch (e) {
+          // unreadable
+        }
+      }
+      if (inlineChange) anyValid = true;
+    }
+    if (!anyValid) return false;
+  }
+  const execRef = text.match(EXEC_PLAN_DOC_RE);
+  if (execRef && !existsSyncSafe(path.resolve(projectRoot, execRef[0]))) {
+    if (!/##\s*(?:变更表|补丁脚本)/.test(text)) return false;
+  }
+  return true;
+}
+
+const UI_FILE_EXT_RE = /\.(html?|css|scss|sass|less|vue|jsx|tsx|xaml|svelte|astro)$/i;
 
 function isUiFilePath(p) {
   const normalized = String(p).replace(/\\/g, '/');
@@ -372,11 +550,9 @@ function isCodingDelegation(prompt) {
 
 function hasExecPlanReference(prompt) {
   if (typeof prompt !== 'string' || prompt === '') return false;
-  return (
-    EXEC_PLAN_DOC_RE.test(prompt) ||
-    CHANGE_NOTE_DOC_RE.test(prompt) ||
-    EXEC_PLAN_EXEMPT_RE.test(prompt)
-  );
+  if (EXEC_PLAN_EXEMPT_RE.test(prompt)) return true;
+  if (EXEC_PLAN_DOC_RE.test(prompt)) return true;
+  return promptChangeNoteRefs(prompt).length > 0;
 }
 
 // 验收类委派：引用验收报告输出路径（review/ui/test-report.json）→ 自动豁免执行书
@@ -425,6 +601,96 @@ function isResearcherDelegation(payload) {
     .split(/\r?\n/, 1)[0]
     .trim();
   return firstLine === RESEARCHER_MARKER;
+}
+
+// ---- v1.15.0 code-worker 任务性质门禁（变更单 docs/changes/worker-task-guard.md）----
+// 主会话可能把需要判断的分析类任务交给禁用思考的 code-worker，或给代码文件委派自报 exec-plan: exempt 绕过执行书。
+// isWorkerTaskDelegation 命中非专用代理；hasWorkerAnalysisIntent 剔除围栏代码块与表格数据行后匹配
+// 分析/设计/决策/开放式措辞；isUiLoopDelegation 白名单识别 UI 量化验收闭环；代码文件 + exempt 一律拒绝。
+const WORKER_ANALYSIS_RE =
+  /(分析一下|分析.{0,6}(原因|问题|为什么)|(?:(?:请|帮我|你|先|去|再|需要)\s*){1,3}(?:分析|设计|规划|评估|判断|决定|排查|诊断|定位|重做|重新设计|重新规划|技术选型|架构设计|方案设计)|(?:^|[\s，。；;\n])\s*(?:请|帮我|先|去|再|需要)?(?:排查|诊断|重做|重新设计|定位.{0,4}(原因|问题)|设计一下)|找.{0,3}原因|查.{0,3}原因|自行(决定|判断|选择|设计|分析|处理|发挥|迭代|验证|检查|测试|探索|重构|优化)|深入(分析|排查|研究)|全面(检查|审查|评估)|顺手|顺便|一并(重构|优化)|仔细(分析|检查|研究)|酌情|视情况|根据情况|根据需要|自己(决定|判断|选择|看着办)|看着办|想办法|想一下|评估一下|评估.{0,6}(方案|风险)|权衡|评审一下|优化一下|改进一下|给出.{0,4}(方案|思路|建议)|提供.{0,4}(方案|思路|建议)|帮我(分析|设计|规划|评估|判断|决定|看看|想想|研究|排查|诊断|定位)|你(来|负责)(分析|设计|决定|判断|规划)|(?:请|帮我|你).{0,8}(?:技术选型|架构设计|方案设计|怎么实现|如何实现|怎么改|如何改))/;
+const WORKER_OPEN_ENDED_RE =
+  /(?:若|如果|如)[^\n]{0,30}(?:仍|依然|还是|异常|失败|不足|不够|有问题|不对齐|错乱)[^\n]{0,20}(?:就|则|再|可)[^\n]{0,10}(?:改|调|修|调整|微调|优化|重试)|(?:异常|失败|有问题|不对|不对齐|不足|不够)[^\n]{0,8}(?:就|则)[^\n]{0,6}(?:改|调|修|调整|微调|处理|优化)/;
+const WORKER_MUTATION_HINT_RE = /(修改|实现|编写|新增|修复|改成|调整|替换|删除|重构|重做|优化|开发|设计|改一下)/;
+const WORKER_DIRECTIVE2_RE = /(?:为|给)[^\n，。；;]{0,12}(?:设计|规划|做)[^\n，。；;]{0,6}(?:方案|选型|架构)/;
+const WORKER_NEGATION_RE =
+  /(?:不得|禁止|严禁|不要|不可|不许|勿)[^\n，。；;]{0,12}(?:自行|自己|擅自)[^\n，。；;]{0,12}/g;
+const UI_LOOP_REPORT_RE = /\.ui-report\.json(?!\w)/i;
+const UI_LOOP_TOOL_RE = /(?:ui-collect\.js|ui-analyzer\.mjs|lvgl-check\.mjs|wpf-check\.mjs)/i;
+const UI_LOOP_SEQUENCE_RE =
+  /采集\s*(?:→|->|=>)\s*(?:[\w./-]+\.(?:js|mjs)\s*)?分析[^\n→]{0,16}(?:→|->|=>)\s*(?:[\w./-]+\.(?:js|mjs)\s*)?修复\s*(?:→|->|=>)\s*(?:[\w./-]+\.(?:js|mjs)\s*)?复测\s*[，,]?\s*(?:直至|直到|至)\s*(?:全部\s*)?(?:error|errors|错误)[^\n]{0,8}[=＝]\s*0/i;
+const WORKER_ANALYSIS_DENY_REASON =
+  '检测到分析/决策类委派：code-worker 是禁用思考的机械执行层，只接收文本级执行书/变更单（精确 old→new 或补丁脚本）或纯文档逐字转录。' +
+  '分析、排查、定位、设计方案、技术选型、自行判断与开放式修复必须由主会话亲自完成（只读勘探可委派 dev-sop:prospector，联网调研 dev-sop:researcher，独立审查 dev-sop:reviewer）。' +
+  '请主会话先分析并产出执行书/变更单（docs/tasks/<slug>-exec.md 或 docs/changes/<slug>.md）后再委派；被拒后不得换说法绕过。';
+const EXEMPT_CODING_DENY_REASON =
+  '代码文件委派不得使用 exec-plan: exempt：exempt 仅限非编码的纯文档逐字转录（且不得含分析/设计/决策要求）。' +
+  'code-worker 修改代码必须按文本级执行书/变更单（精确 old→new 或补丁脚本）机械执行；请主会话亲自勘探并产出执行书/变更单后引用其路径再委派。' +
+  '用户明确要求跳过流程时使用项目根 .dev-sop-skip。';
+
+function isWorkerTaskDelegation(payload) {
+  const sub = getSubagentType(payload);
+  return !(
+    sub.includes('reviewer') ||
+    sub.includes('prospector') ||
+    sub.includes('researcher') ||
+    sub.includes('visual-judge')
+  );
+}
+
+function stripTranscriptionData(prompt) {
+  return stripReviewerFencedBlocks(prompt || '')
+    .split(/\r?\n/)
+    .filter((l) => !/^\s*>/.test(l) && !EXEC_PLAN_EXEMPT_RE.test(l))
+    .join('\n');
+}
+
+function hasWorkerAnalysisIntent(prompt) {
+  if (typeof prompt !== 'string' || prompt === '') return false;
+  const body = stripReviewerFencedBlocks(prompt)
+    .split(/\r?\n/)
+    .filter((l) => !l.trim().startsWith('|'))
+    .join('\n')
+    .replace(WORKER_NEGATION_RE, '');
+  return WORKER_ANALYSIS_RE.test(body) || WORKER_OPEN_ENDED_RE.test(body) || WORKER_DIRECTIVE2_RE.test(body);
+}
+
+function isVerbatimDocDelegation(prompt) {
+  if (typeof prompt !== 'string' || prompt === '') return false;
+  const instr = stripTranscriptionData(prompt);
+  const mutationText = instr
+    .split(/\r?\n/)
+    .filter((l) => !/^\s*#{1,6}\s/.test(l))
+    .join('\n');
+  const noNoise = mutationText
+    .replace(
+      /(?:不要|不得|禁止|严禁|勿|无需|不用)[^\n，。；;]{0,10}(?:修改|改动|调整|删除|实现|优化|设计|替换|重构)[^\n，。；;]{0,10}/g,
+      ''
+    )
+    .replace(/(?:以下|如下|这份|此)?\s*《?设计方案》?\s*(?:全文|文档|内容)?(?=\s*(?:逐字|原样|照抄))/g, '');
+  return (
+    EXEC_PLAN_EXEMPT_RE.test(prompt) &&
+    !isCodingDelegation(prompt) &&
+    /(逐字|原样|照抄)/.test(instr) &&
+    !WORKER_MUTATION_HINT_RE.test(noNoise) &&
+    !/你[^\n]{0,4}(?:设计|决定|判断|规划)|帮我(?:设计|分析|规划)|自行(?:设计|决定|判断)/.test(instr)
+  );
+}
+
+function isUiLoopDelegation(prompt) {
+  if (typeof prompt !== 'string' || prompt === '') return false;
+  return (
+    UI_LOOP_REPORT_RE.test(prompt) &&
+    UI_LOOP_TOOL_RE.test(prompt) &&
+    UI_LOOP_SEQUENCE_RE.test(prompt)
+  );
+}
+
+function stripUiLoopSteps(prompt) {
+  const text = String(prompt || '');
+  const m = UI_LOOP_SEQUENCE_RE.exec(text);
+  const out = m ? text.slice(0, m.index) + '\n' + text.slice(m.index + m[0].length) : text;
+  return out.replace(/自行迭代/g, '');
 }
 
 // ---- v1.13.0 任务文件锁与多任务窗口（规格 docs/specs/concurrent-tasks.md 2.2-2.4）----
@@ -876,7 +1142,9 @@ function acquireWriteSlot(toolName, rawFile, waitMs) {
 // 实测 118 次 reviewer 运行：委派清单 >3000 字时平均 41 次工具调用 / 13.7 分钟，
 // <1500 字时 17 次 / 6 分钟——主会话的步骤化核对清单会把 reviewer 引向到处乱查。
 // isReviewerDelegation：subagent_type 含 'reviewer'（dev-sop:reviewer / reviewer 均命中）。
-// assessReviewerPrompt：剔除围栏代码块（三反引号之间；内联 diff 属数据不计）后，
+// assessReviewerPrompt：按行剔除围栏代码块（围栏起止行允许 0-3 个前导空格；闭合行须与
+// 开围栏同缩进、同字符且长度不短于开围栏，行内只允许空白；+ / - 开头及缩进不匹配的
+// diff 行永不当作围栏；未闭合围栏不丢弃——其后内容回填计入正文 fail-closed，防绕过）后，
 // 正文按"非空白字符数"计 ≤ REVIEWER_PROMPT_MAX_CHARS、列表条目（行首为 数字. / 数字) /
 // - / * / + 后接空白）计 ≤ REVIEWER_PROMPT_MAX_ITEMS → ok；任一超限 → 不放行。
 const REVIEWER_PROMPT_MAX_CHARS = 1500;
@@ -891,8 +1159,44 @@ function isReviewerDelegation(payload) {
   return getSubagentType(payload).includes('reviewer');
 }
 
+function stripReviewerFencedBlocks(prompt) {
+  const lines = String(prompt || '').split(/\r?\n/);
+  const kept = [];
+  let fence = null;
+  let fenceLines = [];
+  for (const line of lines) {
+    if (fence) {
+      const close = /^( {0,3})(`{3,}|~{3,})\s*$/.exec(line);
+      if (
+        close &&
+        close[1].length === fence.indent &&
+        close[2][0] === fence.ch &&
+        close[2].length >= fence.len
+      ) {
+        fence = null;
+        fenceLines = [];
+      } else {
+        fenceLines.push(line);
+      }
+      continue;
+    }
+    const open = /^( {0,3})(`{3,}|~{3,})/.exec(line);
+    if (
+      open &&
+      !(open[2][0] === '`' && line.slice(open[1].length + open[2].length).includes('`'))
+    ) {
+      fence = { indent: open[1].length, ch: open[2][0], len: open[2].length };
+      fenceLines = [];
+      continue;
+    }
+    kept.push(line);
+  }
+  if (fence) kept.push(...fenceLines);
+  return kept.join('\n');
+}
+
 function assessReviewerPrompt(prompt) {
-  const body = String(prompt || '').replace(/```[^]*?(?:```|$)/g, '');
+  const body = stripReviewerFencedBlocks(prompt);
   const chars = body.replace(/\s+/g, '').length;
   const numbered = (body.match(/^\s*\d+[.)]\s+\S/gm) || []).length;
   const dashed = (body.match(/^\s*[-*+]\s+\S/gm) || []).length;
@@ -1080,18 +1384,78 @@ function scanSegmentWrites(seg, targets) {
 }
 
 // 单段命令级写入（重定向已由 scanSegmentWrites 处理）：tee / sed -i / patch / git apply
-function scanCommandWrites(tokens, input, targets) {
+// v1.16.0 增补：cp/mv/install、rm/rmdir/touch、npm/pnpm/yarn 脚本执行
+function scanCommandWrites(tokens, input, targets, baseDir) {
   if (tokens.length === 0) return;
-  const cmd = tokens[0].text.replace(/^\(+/, ''); // 子壳 ( echo … )
+  const cmd = tokens[0].text.replace(/^\(+/, '');
   if (cmd === 'tee') {
     for (const t of tokens.slice(1)) {
-      if (t.text.startsWith('-')) continue; // -a / --append 等旗标
+      if (t.text.startsWith('-')) continue;
       if (/\$\(|`/.test(t.text) || t.text[0] === '$') {
         pushUnique(targets, BASH_WRITE_OPAQUE);
         continue;
       }
       pushUnique(targets, t.text);
     }
+    return;
+  }
+  if (cmd === 'cp' || cmd === 'mv' || cmd === 'install') {
+    const raw = tokens.slice(1);
+    let dest = null;
+    let targetDirFlag = false;
+    const ops = [];
+    for (let i = 0; i < raw.length; i++) {
+      const a = raw[i].text;
+      if (a === '-t' || a === '--target-directory') {
+        targetDirFlag = true;
+        if (raw[i + 1]) { dest = raw[i + 1].text; i++; }
+        continue;
+      }
+      if (a.indexOf('--target-directory=') === 0) {
+        targetDirFlag = true;
+        dest = a.slice('--target-directory='.length);
+        continue;
+      }
+      if (a.startsWith('-')) continue;
+      ops.push(a);
+    }
+    if (!dest) {
+      if (ops.length < 2) {
+        pushUnique(targets, BASH_WRITE_OPAQUE);
+        return;
+      }
+      dest = ops.pop();
+    }
+    if (/\$\(|`/.test(dest) || dest[0] === '$' || ops.some((o) => /\$\(|`/.test(o) || o[0] === '$')) {
+      pushUnique(targets, BASH_WRITE_OPAQUE);
+      return;
+    }
+    const destResolved = path.isAbsolute(dest) ? dest : path.resolve(baseDir || process.cwd(), dest);
+    let destIsDir = targetDirFlag || /[\\/]$/.test(dest);
+    if (!destIsDir) {
+      try { destIsDir = existsSyncSafe(destResolved) && fs.statSync(destResolved).isDirectory(); } catch (e) { destIsDir = false; }
+    }
+    if (destIsDir) {
+      for (const o of ops) {
+        const base = path.basename(o.replace(/[\\/]+$/, ''));
+        pushUnique(targets, path.join(destResolved, base));
+      }
+      if (ops.length === 0) pushUnique(targets, destResolved);
+    } else {
+      pushUnique(targets, destResolved);
+    }
+    return;
+  }
+  if (cmd === 'rm' || cmd === 'rmdir' || cmd === 'touch') {
+    for (const t of tokens.slice(1)) {
+      if (t.text.startsWith('-')) continue;
+      if (/\$\(|`/.test(t.text) || t.text[0] === '$') pushUnique(targets, BASH_WRITE_OPAQUE);
+      else pushUnique(targets, path.isAbsolute(t.text) ? t.text : path.resolve(baseDir || process.cwd(), t.text));
+    }
+    return;
+  }
+  if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') {
+    if (tokens.length > 1) pushUnique(targets, BASH_WRITE_OPAQUE);
     return;
   }
   if (cmd === 'sed') {
@@ -1265,23 +1629,77 @@ function interpreterExecFlag(tokens) {
 // 终修：解释器执行改命令位锚定（interpreterExecFlag，解释器名须为段首词）——
 // bash/sh/zsh/dash 短旗标组合 -[a-z]*c、cmd /c、powershell/pwsh -Command|--command|-c、
 // python -c、node -e → opaque（内层不二次解析，fail-closed 下仅影响日志细节）。
+function interpreterWritesFiles(tokens, baseDir) {
+  if (tokens.length === 0) return false;
+  if (interpreterExecFlag(tokens)) return true;
+  const name = tokens[0].text.replace(/^\(+/, '').toLowerCase();
+  const isInterp =
+    ['node', 'nodejs', 'python', 'python3', 'bash', 'sh', 'zsh', 'dash', 'powershell', 'pwsh'].indexOf(name) !== -1;
+  if (!isInterp) return false;
+  const args = tokens.slice(1).map((t) => t.text);
+  const operands = args.filter((a) => a && !a.startsWith('-'));
+  if (name === 'node') {
+    if (operands.length === 0 && args.some((a) => a === '--version' || a === '-v' || a === '--help')) return false;
+    if (args.indexOf('--check') !== -1) {
+      if (operands.length === 0) return false;
+      const first = operands[0];
+      const resolvedCheck = path.isAbsolute(first) ? first : path.resolve(baseDir || process.cwd(), first);
+      return !existsSyncSafe(resolvedCheck);
+    }
+    if (args.indexOf('--test') !== -1) {
+      const testOps = args.filter((a) => a !== '--test' && a && !a.startsWith('-'));
+      if (testOps.length === 0) return false;
+      const cwd = baseDir || process.cwd();
+      for (const op of testOps) {
+        if (op.indexOf('*') !== -1 || op.indexOf('?') !== -1) return true;
+        const resolved = path.isAbsolute(op) ? op : path.resolve(cwd, op);
+        let rel = path.relative(cwd, resolved);
+        if (rel === '' || rel.startsWith('..')) return true;
+        rel = rel.replace(/\\/g, '/');
+        let isDir = false;
+        try { isDir = existsSyncSafe(resolved) && fs.statSync(resolved).isDirectory(); } catch (e) { isDir = false; }
+        const testLike =
+          isDir ||
+          /(?:^|\/)tests?(?:\/|$)/.test(rel) ||
+          /\.(?:test|spec)\.[^./\\]+$/i.test(rel);
+        if (!testLike) return true;
+      }
+      return false;
+    }
+  }
+  if (name === 'python' || name === 'python3') {
+    if (operands.length === 0 && args.some((a) => a === '--version' || a === '-V' || a === '--help')) return false;
+    if (args.indexOf('-m') !== -1) return true;
+  }
+  if (args.indexOf('-') !== -1) return true;
+  const script = operands[0];
+  if (!script) return false;
+  const resolved = path.isAbsolute(script) ? script : path.resolve(baseDir || process.cwd(), script);
+  return existsSyncSafe(resolved);
+}
+
 function parseBashWriteTargets(command) {
   const targets = [];
   if (typeof command !== 'string' || command === '') return targets;
   const split = splitCommands(command);
   if (split.opaque) {
-    pushUnique(targets, BASH_WRITE_OPAQUE); // 修复轮 P1-1：未闭合引号，整段 opaque（安全侧）
+    pushUnique(targets, BASH_WRITE_OPAQUE);
     return targets;
   }
+  let baseDir = process.cwd();
   for (const rawSeg of split.parts) {
     const seg = rawSeg.trim();
     if (!seg) continue;
     const tokens = tokenizeBashSegment(seg);
-    if (interpreterExecFlag(tokens)) {
-      pushUnique(targets, BASH_WRITE_OPAQUE); // 终修：命令位解释器执行（-c/-e//c/-Command）→ opaque
+    if (tokens.length > 0 && tokens[0].text === 'cd') {
+      if (tokens[1]) baseDir = path.resolve(baseDir, tokens[1].text);
+      continue;
+    }
+    if (interpreterWritesFiles(tokens, baseDir)) {
+      pushUnique(targets, BASH_WRITE_OPAQUE);
     }
     const input = scanSegmentWrites(seg, targets);
-    scanCommandWrites(tokens, input, targets);
+    scanCommandWrites(tokens, input, targets, baseDir);
   }
   return targets;
 }
@@ -1361,6 +1779,19 @@ async function main() {
       return 0;
     }
 
+    // ---- v1.16.0 插件侧 subagent_type 白名单（分析/决策不得转包）----
+    try {
+      const subType = getSubagentType(payload);
+      const baseType = subType.split(':').pop();
+      const allowed = ['code-worker', 'reviewer', 'prospector', 'researcher', 'visual-judge'];
+      if (subType !== '' && allowed.indexOf(baseType) === -1) {
+        appendLog('PreToolUse', toolName, '(agent)', 'deny', 'subagent_type not allowed: ' + subType.slice(0, 40));
+        return deny(SUBAGENT_DENY_REASON);
+      }
+    } catch (e) {
+      process.stderr.write('[dev-sop] failed to scan subagent_type: ' + (e && e.message) + '\n');
+    }
+
     // ---- v1.8.0 prospector 只读勘探放行（规格 2.E，双条件，置于一切委派门禁之前）----
     // 只读勘探代理不写文件、无写入风险：subagent_type 含 'prospector' 且 prompt 首行
     //（trim）精确等于 'PROSPECTOR-READONLY' → 直接放行并记日志 reason=prospector-readonly。
@@ -1433,6 +1864,44 @@ async function main() {
     if (!allow) {
       appendLog('PreToolUse', toolName, '(agent)', 'deny', 'no docs/specs|tasks|changes path referenced');
       return deny(AGENT_DENY_REASON);
+    }
+
+// ---- v1.16.0 变更单/执行书引用真实性校验（防伪造 docs 路径）----
+    try {
+      if (!validateExecPlanReferences(promptText, projectRoot)) {
+        appendLog('PreToolUse', toolName, '(agent)', 'deny', 'invalid exec-plan/change-note reference');
+        return deny(REF_INVALID_DENY_REASON);
+      }
+    } catch (e) {
+      process.stderr.write('[dev-sop] failed to validate exec-plan refs: ' + (e && e.message) + '\n');
+    }
+
+    // ---- v1.15.0 委派任务性质红线（分析/决策不得转包 code-worker；exempt 仅纯文档转录）----
+    try {
+      if (isWorkerTaskDelegation(payload)) {
+        const uiLoop = isUiLoopDelegation(promptText);
+        const pureDoc = isVerbatimDocDelegation(promptText);
+        const scanBody = uiLoop
+          ? stripUiLoopSteps(promptText)
+          : pureDoc
+            ? stripTranscriptionData(promptText)
+            : promptText;
+        if (hasWorkerAnalysisIntent(scanBody)) {
+          appendLog('PreToolUse', toolName, '(agent)', 'deny', 'worker-analysis-intent');
+          return deny(WORKER_ANALYSIS_DENY_REASON);
+        }
+        if (
+          EXEC_PLAN_EXEMPT_RE.test(promptText) &&
+          !pureDoc &&
+          (isCodingDelegation(promptText) || WORKER_MUTATION_HINT_RE.test(promptText))
+        ) {
+          appendLog('PreToolUse', toolName, '(agent)', 'deny', 'coding-delegation-with-exempt');
+          return deny(EXEMPT_CODING_DENY_REASON);
+        }
+      }
+    } catch (e) {
+      process.stderr.write('[dev-sop] failed to scan worker task intent: ' + (e && e.message) + '\n');
+      appendLog('PreToolUse', toolName, '(agent)', 'error', 'scan worker task intent: ' + (e && e.message));
     }
 
     // ---- v1.5.0 执行书硬门禁（docs 引用前提下）----
@@ -1620,55 +2089,63 @@ function gateFileWrite(toolName, rawFile) {
     return deny(taskScopeDenyReason(rawFile, activeClaimCount(windowClaims)));
   }
 
-  // ---- UI hard gate ----
+  // ---- UI hard gate（v1.16.0：须命中 wireframe: approved spec 的 ui-files 声明）----
   if (isUiFilePath(rawFile)) {
-    let wireframe = false;
+    let wireframeSpec = null;
     try {
-      wireframe = hasWireframeApprovedSpec(projectRoot);
+      wireframeSpec = findApprovedSpecForFile(projectRoot, absFile, true);
     } catch (e) {
       process.stderr.write('[dev-sop] failed to check wireframe spec: ' + (e && e.message) + '\n');
       appendLog('PreToolUse', toolName, rawFile, 'error', 'check wireframe spec: ' + (e && e.message));
       return 0;
     }
-    if (wireframe) {
-      appendLog('PreToolUse', toolName, rawFile, 'allow', 'ui wireframe approved');
+    if (wireframeSpec) {
+      appendLog('PreToolUse', toolName, rawFile, 'allow', 'ui wireframe approved: ' + path.basename(wireframeSpec));
+      recordSessionWrite(absFile);
+      touchCtxCodeWrite(rawFile);
       return 0;
     }
-    appendLog('PreToolUse', toolName, rawFile, 'deny', 'UI file without wireframe-approved spec');
-    return deny(UI_DENY_REASON);
+    appendLog('PreToolUse', toolName, rawFile, 'deny', 'UI file not declared in wireframe-approved spec ui-files');
+    return deny(UI_SCOPE_DENY_REASON);
   }
 
-  let approved = false;
+  let declaredSpec = null;
   try {
-    approved = hasApprovedSpec(projectRoot);
+    declaredSpec = findApprovedSpecForFile(projectRoot, absFile, false);
   } catch (e) {
     process.stderr.write('[dev-sop] failed to check specs: ' + (e && e.message) + '\n');
     appendLog('PreToolUse', toolName, rawFile, 'error', 'check specs: ' + (e && e.message));
     return 0;
   }
-  if (approved) {
-    appendLog('PreToolUse', toolName, rawFile, 'allow', 'approved spec found');
+  if (declaredSpec) {
+    appendLog('PreToolUse', toolName, rawFile, 'allow', 'approved spec declares file: ' + path.basename(declaredSpec));
+    recordSessionWrite(absFile);
     touchCtxCodeWrite(rawFile);
     return 0;
   }
 
-  // ---- 变更单解锁（v1.4.0 分级路由）：S/M 快速通道的 approved 变更单同级放行 ----
-  let approvedChangeNote = null;
+  let declaredNote = null;
   try {
-    approvedChangeNote = findApprovedChangeNote(projectRoot);
+    declaredNote = findApprovedChangeNoteForFile(projectRoot, absFile);
   } catch (e) {
     process.stderr.write('[dev-sop] failed to check change notes: ' + (e && e.message) + '\n');
     appendLog('PreToolUse', toolName, rawFile, 'error', 'check change notes: ' + (e && e.message));
     return 0;
   }
-  if (approvedChangeNote) {
-    appendLog('PreToolUse', toolName, rawFile, 'allow', 'approved change note found');
+  if (declaredNote) {
+    appendLog('PreToolUse', toolName, rawFile, 'allow', 'approved change note declares file: ' + path.basename(declaredNote));
+    recordSessionWrite(absFile);
     touchCtxCodeWrite(rawFile);
     return 0;
   }
 
-  appendLog('PreToolUse', toolName, rawFile, 'deny', 'no approved spec');
-  return deny(DENY_REASON);
+  const hasAnyApproved = hasApprovedSpec(projectRoot) || Boolean(findApprovedChangeNote(projectRoot));
+  if (!hasAnyApproved) {
+    appendLog('PreToolUse', toolName, rawFile, 'deny', 'no approved spec');
+    return deny(DENY_REASON);
+  }
+  appendLog('PreToolUse', toolName, rawFile, 'deny', 'file not declared in approved spec/change note');
+  return deny(SCOPE_DENY_REASON);
 }
 
 // 修复轮2（fail-closed）命令级门禁：opaque 写入痕迹（heredoc / 嵌套解释器 -c/-e /
@@ -1750,6 +2227,22 @@ module.exports = {
   isReviewerDelegation,
   assessReviewerPrompt,
   REVIEWER_PROMPT_DENY_REASON,
+  isWorkerTaskDelegation,
+  hasWorkerAnalysisIntent,
+  isUiLoopDelegation,
+  WORKER_ANALYSIS_DENY_REASON,
+  EXEMPT_CODING_DENY_REASON,
+  SCOPE_DENY_REASON,
+  UI_SCOPE_DENY_REASON,
+  REF_INVALID_DENY_REASON,
+  SUBAGENT_DENY_REASON,
+  findApprovedSpecForFile,
+  findApprovedChangeNoteForFile,
+  isFileDeclaredInApprovedDocs,
+  validateExecPlanReferences,
+  promptChangeNoteRefs,
+  writesFileFor,
+  recordSessionWrite,
   CTX_TOUCH_PREFIX,
   ctxTouchFileFor,
   hasApprovedSpec,
@@ -1757,6 +2250,7 @@ module.exports = {
   findApprovedChangeNote,
   referencesDocsPath,
   isWhitelisted,
+  isUiFilePath,
   isCodingDelegation,
   hasExecPlanReference,
   isAcceptanceDelegation,

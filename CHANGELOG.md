@@ -1,5 +1,36 @@
 # 更新日志
 
+## [1.16.0] - 2026-12-19
+
+### 变更
+
+- **写入门禁严格声明匹配**：gateFileWrite 只放行已批准 spec code-files/ui-files 或已批准变更单 changed-files 声明的文件；UI 文件须命中 wireframe: approved spec 的 ui-files
+- **委派门禁加固**：变更单/执行书引用真实性校验（存在+approved+changed-files 或内联变更单；-accept.md 不作执行书）；插件侧 subagent_type 白名单
+- **Bash 写门禁收紧**：精确 test/tests/__tests__ 目录与根级 package.json/README；cp/mv/install/rm/rmdir/touch、npm/pnpm/yarn、项目内解释器脚本视为写入/opaque
+- **Stop 未声明改动拦截**：gate 记录会话写入清单，accept-check 对未声明文件 block
+- 其他：DEV_INTENT_RE/hooks.json 触发词扩宽；UI 扩展名补 svelte/astro；frontmatter 读到闭合 ---；test-guard 缺显式 timeout 拒绝；v1.15.0 残余正则边界修复
+
+### 背景
+
+- v1.15.0 审查与深度排查发现的历史 approved spec 全局解锁、假 docs 引用、Bash 绕过、Stop 盲区等 P0/P1 漏洞
+
+### 测试
+
+- 新增 test/gate-hardening.test.js；全量回归见 docs/changes/gate-hardening.test-report.json
+
+## [1.15.0] - 2026-12-19
+
+### 变更
+
+- **委派任务性质红线（agent 委派门禁）**：`hooks/gate.js` 对非 reviewer/prospector/researcher/visual-judge 委派新增两道硬门禁——①命中分析/决策/设计/开放式措辞（分析原因、设计方案、自行决定、若仍异常就调整等，剔除围栏代码块与表格数据行后匹配）→ deny，提示主会话亲自分析；②代码文件委派 + `exec-plan: exempt` → deny（exempt 仅限纯文档逐字转录）；UI 量化验收闭环（`ui-report.json` + 量化脚本 + 采集/error=0 循环）白名单放行
+- **三层硬约束**：`agents/code-worker.md` 顶部新增任务类型自检（不符即零工具调用停报）；`hooks/inject.js` CONTEXT_TEXT 前置【委派红线】、REMINDER_TEXT 补关键标记；SKILL 硬规则新增委派红线；stages-detail 第 6.5 / 9 节同步
+- 版本号同步：plugin.json / marketplace.json / README 标题
+
+### 背景
+
+- 用户反馈：主会话有概率偷懒把分析任务交给禁用思考只能机械执行的 code-worker，且代码文件委派自报 `exec-plan: exempt` 即可绕过执行书，导致开发出错/返工；worker 只对任务要求的内容负责、完成后仅做任务范围内的初步检查并汇报，主会话不得把复杂或需要决策判断的内容和行为交给 worker
+- 测试：新增 `test/worker-task-guard.test.js`（纯函数 + gate e2e + 注入文案），全量回归见 docs/changes/worker-task-guard.test-report.json
+
 ## [1.14.0] - 2026-12-08
 
 ### 变更
